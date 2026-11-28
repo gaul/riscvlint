@@ -121,7 +121,8 @@
 //          the register the finding renders; and check_odd_move and
 //          check_no_effect, the moves spelled otherwise and the
 //          instructions that change nothing.
-//   all    every family's shapes in one program, every mode's titles, and
+//   all    every family's shapes in one program, drawn by weights that
+//          raise the rare titles (plant_all), every mode's titles, and
 //          a control drawn from any mode's, so that a check meets the
 //          shapes the others plant; half its programs scanned with emu's
 //          extensions. emu's loops and indexed loads are left to emu's
@@ -2308,6 +2309,33 @@ static void plant_any(void)
         plant_emu,
     };
     planters[rr(sizeof planters / sizeof planters[0])]();
+}
+
+// all: a family drawn in inverse proportion to how often its rarest
+// title fires, so that each family's rarest fires about as often as
+// another's; but none below half an equal share, so that every family
+// is still mixed in. Out of 1000: set from 10000 programs of each mode
+// on a K3 (emu's yield halved, as all assumes emu's extensions in half
+// its programs), then corrected once by what 10000 of all yielded.
+static void plant_all(void)
+{
+    static const struct {
+        void (*plant)(void);
+        unsigned weight;
+    } plants[] = {
+        { plant_ext, 45 },   { plant_dead, 45 },   { plant_remat, 45 },
+        { plant_mem, 74 },   { plant_const, 128 }, { plant_stack, 45 },
+        { plant_fp, 110 },   { plant_shift, 159 }, { plant_branch, 143 },
+        { plant_copy, 45 },  { plant_emu, 161 },
+    };
+    unsigned r = rr(1000);
+    for (size_t i = 0; i < sizeof plants / sizeof plants[0]; i++) {
+        if (r < plants[i].weight) {
+            plants[i].plant();
+            return;
+        }
+        r -= plants[i].weight;
+    }
 }
 
 static void gen_body(void (*plant)(void))
@@ -4524,7 +4552,7 @@ static const mode_t_ modes[] = {
                "compare-exchange loop foldable to amocas" },
       plant_emu, emu_control },
     // Its titles are every other mode's, gathered by all_titles().
-    { "all", { NULL }, plant_any, control_any },
+    { "all", { NULL }, plant_all, control_any },
     { "self", { NULL }, plant_any, NULL },
 };
 
