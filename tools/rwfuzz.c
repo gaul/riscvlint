@@ -137,9 +137,11 @@
 //   -n  programs to generate (default 100000)
 //   -s  seed, mixed into the fixed default one (default 0)
 // Exit status: 0 when every finding was applied and matched; 1 on a
-// mismatch, or on a finding the harness could not apply (a rendering it
-// no longer reads would otherwise drop out of the test silently); 2 on
-// a usage or environment error, a run that tested no finding included.
+// mismatch, on a finding the harness could not apply (a rendering it
+// no longer reads would otherwise drop out of the test silently), or on
+// a title of the mode's that no finding run carried (nor would a check
+// that stopped firing); 2 on a usage or environment error, a run that
+// tested no finding included.
 //
 // The programs run on the host, so rwfuzz needs a riscv64 one with Zba,
 // Zbb and Zbs, which RVA23 hosts such as the SpacemiT K3 have. Built by
@@ -4683,10 +4685,15 @@ int main(int argc, char **argv)
     printf("rwfuzz %s: %ld programs, %ld findings run, %ld mismatches "
            "(%ld side entries), %ld not applied\n", mode->name, programs,
            tested, mismatches, entries, unapplied);
+    int unrun = 0;
     for (int i = 0; i < TITLES_MAX && mode->titles[i] != NULL; i++) {
         printf("  %8ld  %s", per_title[i], mode->titles[i]);
         if (per_title_bad[i] != 0) {
             printf(" (%ld mismatched)", per_title_bad[i]);
+        }
+        if (per_title[i] == 0) {
+            printf(" (none run)");
+            unrun++;
         }
         printf("\n");
     }
@@ -4705,7 +4712,11 @@ int main(int argc, char **argv)
                 "title or the check changed?\n");
         return 2;
     }
-    return mismatches != 0 || unapplied != 0 ? 1 : 0;
+    if (unrun != 0) {
+        fprintf(stderr, "rwfuzz: no finding of %d of the mode's titles was "
+                "run -- has a check stopped firing?\n", unrun);
+    }
+    return mismatches != 0 || unapplied != 0 || unrun != 0 ? 1 : 0;
 }
 
 #endif
