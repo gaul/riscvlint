@@ -121,6 +121,11 @@
 //          the register the finding renders; and check_odd_move and
 //          check_no_effect, the moves spelled otherwise and the
 //          instructions that change nothing.
+//   all    every family's shapes in one program, every mode's titles, and
+//          a control drawn from any mode's, so that a check meets the
+//          shapes the others plant; half its programs scanned with emu's
+//          extensions. emu's loops and indexed loads are left to emu's
+//          control, which alone keeps a loop's retry able to end.
 //   self   the harness's own check: each program against its spelling
 //          with nothing compressed. Any difference is a bug in rwfuzz's
 //          encoders.
@@ -4445,7 +4450,9 @@ static bool emu_control(const prog_t *p, int i, edits_t *ed)
     return true;
 }
 
-#define TITLES_MAX 16
+#define TITLES_MAX 64
+
+static bool control_any(const prog_t *p, int i, edits_t *ed);
 
 struct mode {
     const char *name;
@@ -4516,14 +4523,71 @@ static const mode_t_ modes[] = {
                "constant loaded for one equality branch",
                "compare-exchange loop foldable to amocas" },
       plant_emu, emu_control },
+    // Its titles are every other mode's, gathered by all_titles().
+    { "all", { NULL }, plant_any, control_any },
     { "self", { NULL }, plant_any, NULL },
 };
 
-// What the scan assumes beyond EXTENSIONS: for the emu mode, the
-// extensions the K3 cannot run, which its expansions stand in for.
+#define NMODES (sizeof modes / sizeof modes[0])
+
+static mode_t_ all_mode;
+
+static void all_titles(void)
+{
+    all_mode = *mode;
+    int n = 0;
+    for (size_t m = 0; m < NMODES; m++) {
+        for (int i = 0; i < TITLES_MAX && modes[m].titles[i] != NULL; i++) {
+            bool dup = false;
+            for (int k = 0; k < n; k++) {
+                dup |= strcmp(all_mode.titles[k], modes[m].titles[i]) == 0;
+            }
+            if (!dup) {
+                all_mode.titles[n++] = modes[m].titles[i];
+            }
+        }
+    }
+    mode = &all_mode;
+}
+
+// all: one family's control, starting from a random one. The slots emu
+// fixes -- an LR/SC loop, an indexed load's address -- are left to emu's,
+// since another's could turn the loop's retry into one that never ends.
+static bool control_any(const prog_t *p, int i, edits_t *ed)
+{
+    size_t start = rr(NMODES);
+    for (size_t k = 0; k < NMODES; k++) {
+        const mode_t_ *m = &modes[(start + k) % NMODES];
+        ed->n = 0;
+        if (m->control == NULL || m->control == control_any ||
+            !m->control(p, i, ed)) {
+            continue;
+        }
+        bool fixed = false;
+        for (int e = 0; e < ed->n; e++) {
+            int at = ed->e[e].at;
+            fixed |= p->s[at].fixed;
+            for (int b = at; b < p->epi; b++) {
+                fixed |= is_transfer(&p->s[b]) && p->s[b].aim < 0 &&
+                         p->s[b].target == at;
+            }
+        }
+        if (!fixed || m->control == emu_control) {
+            return true;
+        }
+    }
+    ed->n = 0;
+    return false;
+}
+
+// Whether the scan of this program assumes the extensions the K3 cannot
+// run, which emu's expansions stand in for: always in emu, in half of
+// all's programs.
+static bool assume_emu;
+
 static unsigned mode_extensions(void)
 {
-    return strcmp(mode->name, "emu") == 0
+    return assume_emu
         ? RISCVLINT_EXT_ZILX | RISCVLINT_EXT_ZIBI | RISCVLINT_EXT_ZACAS : 0;
 }
 
@@ -4623,6 +4687,11 @@ int main(int argc, char **argv)
         usage();
         return 2;
     }
+    bool all = strcmp(mode->name, "all") == 0;
+    if (all) {
+        all_titles();
+    }
+    assume_emu = strcmp(mode->name, "emu") == 0;
     if (cs_open(CS_ARCH_RISCV, RISCVLINT_CS_MODE, &cs) != CS_ERR_OK) {
         fprintf(stderr, "rwfuzz: cs_open failed\n");
         return 2;
@@ -4637,6 +4706,9 @@ int main(int argc, char **argv)
     long per_title[TITLES_MAX] = { 0 }, per_title_bad[TITLES_MAX] = { 0 };
     for (long it = 0; it < programs; it++) {
         alarm(10);
+        if (all) {
+            assume_emu = coin(2);
+        }
         build(mode->plant);
         run_original();
         if (mode->control == NULL) {
