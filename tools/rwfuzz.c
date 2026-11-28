@@ -3183,12 +3183,18 @@ static bool window_edits(const prog_t *p, const hit_t *h, edits_t *ed)
 // by format.
 static uint32_t rename_reads(uint32_t w, unsigned from, unsigned to)
 {
-    unsigned op = w & 0x7fu;
+    unsigned op = w & 0x7fu, f7 = w >> 25;
+    // An FP instruction reads an x register in rs1 only as fmv.w.x and
+    // fmv.d.x, which fli's rs2 of 1 tells apart, and the fcvts from one.
+    bool from_x = op == OP_FP &&
+        (f7 == 0x68 || f7 == 0x69 ||
+         ((f7 == 0x78 || f7 == 0x79) && (w >> 20 & 31u) == 0));
     bool rs1 = op == OP_OP || op == OP_OP32 || op == OP_STORE ||
                op == OP_BRANCH || op == OP_IMM || op == OP_IMM32 ||
-               op == OP_LOAD || op == OP_JALR;
+               op == OP_LOAD || op == OP_JALR || op == OP_LOADFP ||
+               op == OP_STOREFP || op == 0x2fu || from_x;   // 0x2f: AMO
     bool rs2 = op == OP_OP || op == OP_OP32 || op == OP_STORE ||
-               op == OP_BRANCH;
+               op == OP_BRANCH || op == 0x2fu;
     if (rs1 && (w >> 15 & 31u) == from) {
         w = (w & ~(31u << 15)) | to << 15;
     }
