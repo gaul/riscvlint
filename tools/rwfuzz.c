@@ -3866,6 +3866,9 @@ static void run(const prog_t *p, const state_t *in, result_t *out)
     run_state = *in;
     run_state.buf = (uint64_t)(uintptr_t)exec_mem;
     out->sig = 0;
+    // A timer of its own, so that a rewrite that loops is a result that
+    // differs rather than a hang of every later run of the program.
+    unsigned outer = alarm(10);
     if (sigsetjmp(escape, 0) == 0) {
         in_jit = 1;
         ((void (*)(state_t *, void *, void *))(void *)jit)(
@@ -3874,6 +3877,7 @@ static void run(const prog_t *p, const state_t *in, result_t *out)
     } else {
         out->sig = caught;
     }
+    alarm(outer);
     out->st = run_state;
     memcpy(out->mem, exec_mem, BUF_SIZE);
     memcpy(out->stack, exec_stack, STACK_SIZE);
