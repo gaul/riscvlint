@@ -3056,6 +3056,19 @@ static bool assemble(const prog_t *p, const char *text, seq_t *q)
                    seq_word(q, enc_s(f3, ra, rd, (int32_t)imm));
         }
     }
+    static const char *const fmem[4] = { "flw", "fld", "fsw", "fsd" };
+    for (unsigned k = 0; k < 4; k++) {
+        if (strcmp(mn, fmem[k]) != 0) {
+            continue;
+        }
+        if (nops != 2 || !parse_freg(ops[0], &fd) ||
+            !parse_mem(ops[1], &imm, &ra) || !in_imm12(imm)) {
+            return false;
+        }
+        bool dbl = k & 1u;
+        return seq_word(q, k < 2 ? fload(dbl, fd, ra, (int32_t)imm)
+                                 : fstore(dbl, fd, ra, (int32_t)imm));
+    }
     static const struct {
         const char *name;
         unsigned f3;
@@ -3468,11 +3481,11 @@ static bool sp_access(const slot_t *s, int64_t *off)
         return false;
     }
     unsigned op = s->word & 0x7fu;
-    if (op == OP_LOAD) {
+    if (op == OP_LOAD || op == OP_LOADFP) {
         *off = sext(s->word >> 20, 12);
         return true;
     }
-    if (op == OP_STORE) {
+    if (op == OP_STORE || op == OP_STOREFP) {
         *off = store_off(s->word);
         return true;
     }
@@ -3481,10 +3494,12 @@ static bool sp_access(const slot_t *s, int64_t *off)
 
 static uint32_t with_off(uint32_t w, int64_t off)
 {
-    if ((w & 0x7fu) == OP_LOAD) {
+    unsigned op = w & 0x7fu;
+    if (op == OP_LOAD || op == OP_LOADFP) {
         return (w & 0x000fffffu) | ((uint32_t)off & 0xfffu) << 20;
     }
-    return enc_s(w >> 12 & 7u, w >> 15 & 31u, w >> 20 & 31u, (int32_t)off);
+    return (enc_s(w >> 12 & 7u, w >> 15 & 31u, w >> 20 & 31u, (int32_t)off) &
+            ~0x7fu) | op;
 }
 
 // check_push_run's and check_release_run's `one addi sp, sp, K for N
