@@ -1668,6 +1668,26 @@ static void plant_tail(void)
     }
 }
 
+// A branch reading c, which the fold of what set c needs dead on both
+// ways out. Half the time it skips an xori that changes another
+// register, so the two ways differ, and lands on a write of c; otherwise
+// its target is anywhere, and c dead only by chance.
+static void push_branch_killing(unsigned f3, unsigned a, unsigned b,
+                                unsigned c)
+{
+    if (coin(2)) {
+        push_branch_to(f3, a, b, 0);
+        return;
+    }
+    push_branch_to(f3, a, b, 2);
+    unsigned d = breg();
+    while (d == c) {
+        d = breg();
+    }
+    push(enc_i(OP_IMM, 4, d, d, -1));
+    push(li(c, small_imm()));
+}
+
 // branch: shapes for each of the control-flow checks.
 static void plant_branch(void)
 {
@@ -1684,11 +1704,11 @@ static void plant_branch(void)
     case 1:                                     // li 0 or 1 + ordered branch
         push(li(c, (int32_t)rr(2)));
         f3 = 4 + rr(4);
-        push_branch_to(f3, coin(2) ? x : c, coin(2) ? c : x, 0);
+        push_branch_killing(f3, coin(2) ? x : c, coin(2) ? c : x, c);
         break;
     case 2:                                     // li 0 + equality branch
         push(li(c, 0));
-        push_branch_to(rr(2), coin(2) ? x : c, coin(2) ? c : x, 0);
+        push_branch_killing(rr(2), coin(2) ? x : c, coin(2) ? c : x, c);
         break;
     case 3: {                                   // a condition, then beqz/bnez
         unsigned a = sreg(), b = sreg();
@@ -1699,7 +1719,7 @@ static void plant_branch(void)
         case 3: push(enc_i(OP_IMM, 2 + rr(2), c, a, small_imm())); break;
         default: push(enc_r(OP_OP, 3, 0, c, X0, a)); break;         // snez
         }
-        push_branch_to(rr(2), c, X0, 0);
+        push_branch_killing(rr(2), c, X0, c);
         break;
     }
     case 4:                                     // a branch over a jump
@@ -2233,7 +2253,7 @@ static void plant_emu(void)
         unsigned c = r[0], x = r[1];
         static const int32_t ks[] = { -1, 1, 5, 31, 0, 32, -2 };
         push(li(c, coin(3) ? ks[rr(7)] : 1 + (int32_t)rr(31)));
-        push_branch_to(rr(2), coin(2) ? x : c, coin(2) ? c : x, 0);
+        push_branch_killing(rr(2), coin(2) ? x : c, coin(2) ? c : x, c);
         if (coin(3)) {
             push(add(breg(), c, sreg()));
         }
