@@ -262,8 +262,11 @@ except a handful of `jalr ra,0(ra)` that were already two.
   the target lacks. That gate is three-valued: Go emits no attributes
   section at all, and Go holds almost the whole population, so a check
   suppresses itself only on positive evidence of absence -- an arch
-  string that is present and does not name the extension. When the set
-  had to be assumed rather than read, the run says so.
+  string that is present and does not name the extension. A kernel
+  module, marked by `.modinfo`, declares none either, but its baseline is
+  known: it is linted as rv64ima, plus C when `e_flags` records it, since
+  the kernel reaches Zb* and the rest only through alternatives. When the
+  set had to be assumed rather than read, the run says so.
 
 * **li + mul foldable to shNadd** -- `li rc,{3,5,9}` + `mul rd,rx,rc`
   multiplies by a small constant in two instructions, one of which exists
@@ -2609,9 +2612,9 @@ table to attribute against, which a Debian binary has not.
 Two fields armlint has no counterpart for. `arch` is the object's
 `Tag_RISCV_arch` string, or `null` where it declares none, and
 `extensions` is how the gate was decided -- `declared`, `forced` (`-m`
-was given), or `unrestricted` (no attributes and no `-m`). These carry
-what the human report's `note:` lines say, and a gated finding means
-nothing without them: a Zcb finding against an object that declares no
+was given), `kernel` (a kernel module's baseline) or `unrestricted` (no
+attributes and no `-m`). These carry what the human report's `note:`
+lines say, and a gated finding means nothing without them: a Zcb finding against an object that declares no
 Zcb is the answer to "what would rebuilding buy me", not a defect.
 
 An audit finding (`-a`) carries four more: `audit` (`imm` or `const`),

@@ -37,6 +37,7 @@
 #define SHF_EXECINSTR 0x4
 #define STT_FUNC      2
 #define SHT_RISCV_ATTRIBUTES 0x70000003
+#define EF_RISCV_RVC  0x1
 
 typedef struct {
     unsigned char e_ident[EI_NIDENT];
@@ -167,6 +168,28 @@ static const char *find_arch_string(const uint8_t *base, size_t map_len,
         }
     }
     return NULL;
+}
+
+// A kernel module declares no arch: Kbuild passes -mno-riscv-attribute.
+// Its baseline is still known: rv64ima, plus C under CONFIG_RISCV_ISA_C,
+// which e_flags records. The kernel reaches Zb*, Zacas and the rest only
+// through alternatives, so a check gated on them would suggest code the
+// kernel cannot run unpatched.
+static bool is_kernel_module(const uint8_t *base, size_t map_len,
+                             const Elf64_Ehdr *eh)
+{
+    if (eh->e_type != ET_REL || eh->e_shstrndx >= eh->e_shnum) return false;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    const Elf64_Shdr *ss = &sh[eh->e_shstrndx];
+    if (ss->sh_offset > map_len || ss->sh_size > map_len - ss->sh_offset ||
+        ss->sh_size == 0 || base[ss->sh_offset + ss->sh_size - 1] != '\0')
+        return false;
+    const char *shstr = (const char *)(base + ss->sh_offset);
+    for (unsigned i = 0; i < eh->e_shnum; i++)
+        if (sh[i].sh_name < ss->sh_size &&
+            strcmp(shstr + sh[i].sh_name, ".modinfo") == 0)
+            return true;
+    return false;
 }
 
 // ---- reporting ----
@@ -1394,6 +1417,16 @@ static int scan_file(csh handle, const char *path)
                 if (declared & RISCVLINT_EXT_DECLARED && !json_mode)
                     printf("note: %s: -m overrides the arch declared in the "
                            "object\n", path);
+            } else if (!(declared & RISCVLINT_EXT_DECLARED) &&
+                       is_kernel_module(base, map_len, eh)) {
+                bool rvc = eh->e_flags & EF_RISCV_RVC;
+                effective = RISCVLINT_EXT_DECLARED |
+                            (rvc ? RISCVLINT_EXT_C : 0);
+                source = "kernel";
+                if (!json_mode)
+                    printf("note: %s: kernel module without arch "
+                           "attributes; linted as rv64ima%s (pass -m to "
+                           "override)\n", path, rvc ? "c" : "");
             } else {
                 effective = declared;
                 source = declared & RISCVLINT_EXT_DECLARED ? "declared"

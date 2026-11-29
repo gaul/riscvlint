@@ -1,0 +1,14 @@
+note: kernel_module_arch.o: kernel module without arch attributes; linted as rv64imac (pass -m to override)
+instruction compressible to a base C form at offset: 0x4: -> c.add (4 -> 2 bytes) (1 instructions)
+  add s0, s0, t2
+
+instruction compressible to a base C form at offset: 0x10: -> c.addi (4 -> 2 bytes) (1 instructions)
+  addi s0, s0, 1
+
+instruction compressible to a base C form at offset: 0x14: -> c.jr (4 -> 2 bytes) (1 instructions)
+  ret 
+
+Optimization opportunities by type:
+       3  instruction compressible to a base C form
+
+3 optimization opportunities in 6 instructions
