@@ -5435,6 +5435,19 @@ static void test_census(csh handle)
     CHECK(strcmp(riscvlint_census_profile(census), "RVA20U64") == 0);
     riscvlint_census_destroy(census);
 
+    // Capstone names Zvbb's subset Zvkb, and RVA23 mandates Zvbb.
+    static const uint8_t zvkb[] = {
+        0xd7, 0x80, 0x21, 0x06,        // vandn.vv v1,v2,v3   Zvkb
+        0xd7, 0xb0, 0x21, 0x52,        // vror.vi v1,v2,3     Zvkb
+    };
+    census = riscvlint_census_create();
+    CHECK(census != NULL);
+    if (!census) return;
+    riscvlint_census_scan(census, handle, zvkb, sizeof zvkb, 0x1000);
+    CHECK(riscvlint_census_extension_count(census, "Zvkb") == 2);
+    CHECK(strcmp(riscvlint_census_profile(census), "RVA23U64") == 0);
+    riscvlint_census_destroy(census);
+
     // An undecodable halfword is resynchronised past and counted, so the
     // skipped total bounds what the census could have missed. 0x9c00 is
     // a hole in the compressed quadrant 0 that not even Zcb fills; the

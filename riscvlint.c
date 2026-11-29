@@ -9594,7 +9594,9 @@ enum {
 // instruction a census could count: the memory-model tags (Ziccif,
 // Ziccrse, Ziccamoa, Zicclsm, Za128rs, Za64rs, Zic64b), Zkt's timing
 // guarantee, and Supm. RVA22's B is written out as the three it
-// bundles, which is how capstone's predicates spell it.
+// bundles, which is how capstone's predicates spell it. So is Zvbb's
+// subset Zvkb, which capstone names for vandn, vrol, vror, vrev8 and
+// vbrev8.
 //
 // Anything missing here is CENSUS_UNPROFILED, and that is the right
 // answer rather than an omission: Zbc, Zbkb, Zfh, Zacas, Ztso, Zcmp,
@@ -9616,10 +9618,10 @@ static const struct {
     { "Zihpm", CENSUS_RVA22 },
 
     { "V", CENSUS_RVA23 },        { "Zvfhmin", CENSUS_RVA23 },
-    { "Zvbb", CENSUS_RVA23 },     { "Zicond", CENSUS_RVA23 },
-    { "Zimop", CENSUS_RVA23 },    { "Zcmop", CENSUS_RVA23 },
-    { "Zcb", CENSUS_RVA23 },      { "Zfa", CENSUS_RVA23 },
-    { "Zawrs", CENSUS_RVA23 },
+    { "Zvbb", CENSUS_RVA23 },     { "Zvkb", CENSUS_RVA23 },
+    { "Zicond", CENSUS_RVA23 },   { "Zimop", CENSUS_RVA23 },
+    { "Zcmop", CENSUS_RVA23 },    { "Zcb", CENSUS_RVA23 },
+    { "Zfa", CENSUS_RVA23 },      { "Zawrs", CENSUS_RVA23 },
 
     // Mandatory at RVA22 (Zicbop, Zihintpause) and RVA23 (Zihintntl),
     // but all three are hint encodings: `prefetch.r` is an `ori x0`,
