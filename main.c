@@ -85,6 +85,9 @@ typedef struct {
 
 #define R_RISCV_CALL     18
 #define R_RISCV_CALL_PLT 19
+#define R_RISCV_ADD16    34
+#define R_RISCV_ADD32    35
+#define R_RISCV_SUB16    38
 
 // ---- Tag_RISCV_arch ----
 //
@@ -1160,6 +1163,72 @@ static uint64_t anchor_of(void *ctx, uint64_t addr)
 
 // ---- scanning ----
 
+// A kernel module's patch sites: the code an .alternative entry replaces
+// at boot, and the nop or j a __jump_table entry toggles. The kernel
+// builds them under `.option norvc` so they can be rewritten, which makes
+// their words as unsettled as a relocated one's. Both entries are 16
+// bytes and open with an R_RISCV_ADD32 of the site; an .alternative
+// entry holds the length it replaces at +10, and a jump label is 4.
+static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
+                             size_t map_len, const Elf64_Ehdr *eh,
+                             const Elf64_Shdr *sh, unsigned self)
+{
+    if (eh->e_type != ET_REL || eh->e_shstrndx >= eh->e_shnum) return;
+    const Elf64_Shdr *ss = &sh[eh->e_shstrndx];
+    if (ss->sh_offset > map_len || ss->sh_size > map_len - ss->sh_offset ||
+        ss->sh_size == 0 || base[ss->sh_offset + ss->sh_size - 1] != '\0')
+        return;
+    const char *shstr = (const char *)(base + ss->sh_offset);
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        const Elf64_Shdr *rs = &sh[i];
+        if (rs->sh_type != SHT_RELA || rs->sh_info >= eh->e_shnum ||
+            rs->sh_link >= eh->e_shnum ||
+            rs->sh_entsize != sizeof(Elf64_Rela))
+            continue;
+        const Elf64_Shdr *ds = &sh[rs->sh_info], *ys = &sh[rs->sh_link];
+        if (ds->sh_name >= ss->sh_size) continue;
+        bool alt = strcmp(shstr + ds->sh_name, ".alternative") == 0;
+        if (!alt && strcmp(shstr + ds->sh_name, "__jump_table") != 0)
+            continue;
+        if (rs->sh_offset > map_len || rs->sh_size > map_len - rs->sh_offset ||
+            ds->sh_offset > map_len || ds->sh_size > map_len - ds->sh_offset ||
+            ys->sh_offset > map_len || ys->sh_size > map_len - ys->sh_offset ||
+            ys->sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        const Elf64_Rela *r = (const Elf64_Rela *)(base + rs->sh_offset);
+        const Elf64_Sym *y = (const Elf64_Sym *)(base + ys->sh_offset);
+        size_t n = rs->sh_size / sizeof *r, ny = ys->sh_size / sizeof *y;
+        for (size_t j = 0; j < n; j++) {
+            uint64_t o = r[j].r_offset;
+            uint64_t sym = r[j].r_info >> 32;
+            if ((uint32_t)r[j].r_info != R_RISCV_ADD32 || o % 16 ||
+                o > ds->sh_size || ds->sh_size - o < 16 || sym >= ny ||
+                y[sym].st_shndx != self)
+                continue;
+            uint64_t at = y[sym].st_value + (uint64_t)r[j].r_addend;
+            uint16_t len = 4;
+            if (alt) {
+                // The length is a label difference, which GCC leaves to
+                // an R_RISCV_ADD16 and R_RISCV_SUB16 on the field.
+                memcpy(&len, base + ds->sh_offset + o + 10, sizeof len);
+                uint64_t v = len;
+                for (size_t k = j; k < n && k < j + 8; k++) {
+                    uint64_t s = r[k].r_info >> 32;
+                    if (r[k].r_offset != o + 10 || s >= ny) continue;
+                    uint64_t sv = y[s].st_value + (uint64_t)r[k].r_addend;
+                    if ((uint32_t)r[k].r_info == R_RISCV_ADD16) v += sv;
+                    if ((uint32_t)r[k].r_info == R_RISCV_SUB16) v -= sv;
+                }
+                len = (uint16_t)v;
+            }
+            for (uint64_t k = 0; k < len; k += 2) {
+                uint64_t a = at + k;
+                riscvlint_state_set_relocs(state, &a, 1);
+            }
+        }
+    }
+}
+
 // `set` says the state already holds this section, set for -c and
 // read since only by the chain scan, which changes nothing the checks
 // read; setting it again would decode the section a second time.
@@ -1200,6 +1269,8 @@ static void scan_section(csh handle, riscvlint_state *state,
         riscvlint_state_set_relocs(state, offs, m);
         free(offs);
     }
+    if (self < eh->e_shnum)
+        mark_patch_sites(state, base, map_len, eh, sh, self);
 
     report_ctx ctx = { handle, state, syms, name };
     riscvlint_scan(state, handle, code, size, vaddr,
