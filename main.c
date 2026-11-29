@@ -8,6 +8,9 @@
 // broken run, and `riscvlint ./bianry && echo clean` reports a typo as
 // a clean binary.
 
+// realpath and strnlen, for the debug-file lookup; -std=c11 hides them.
+#define _XOPEN_SOURCE 700
+
 #include "riscvlint.h"
 
 #include <fcntl.h>
@@ -170,6 +173,29 @@ static const char *find_arch_string(const uint8_t *base, size_t map_len,
     return NULL;
 }
 
+// The section called NAME, when its contents lie inside the file.
+static const Elf64_Shdr *section_named(const uint8_t *base, size_t map_len,
+                                       const Elf64_Ehdr *eh, const char *name)
+{
+    if (eh->e_shstrndx >= eh->e_shnum) return NULL;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    const Elf64_Shdr *ss = &sh[eh->e_shstrndx];
+    if (ss->sh_offset > map_len || ss->sh_size > map_len - ss->sh_offset ||
+        ss->sh_size == 0 || base[ss->sh_offset + ss->sh_size - 1] != '\0')
+        return NULL;
+    const char *shstr = (const char *)(base + ss->sh_offset);
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_name >= ss->sh_size ||
+            strcmp(shstr + sh[i].sh_name, name) != 0)
+            continue;
+        if (sh[i].sh_type == SHT_NOBITS || sh[i].sh_offset > map_len ||
+            sh[i].sh_size > map_len - sh[i].sh_offset)
+            return NULL;
+        return &sh[i];
+    }
+    return NULL;
+}
+
 // A kernel module declares no arch: Kbuild passes -mno-riscv-attribute.
 // Its baseline is still known: rv64ima, plus C under CONFIG_RISCV_ISA_C,
 // which e_flags records. The kernel reaches Zb*, Zacas and the rest only
@@ -178,17 +204,161 @@ static const char *find_arch_string(const uint8_t *base, size_t map_len,
 static bool is_kernel_module(const uint8_t *base, size_t map_len,
                              const Elf64_Ehdr *eh)
 {
-    if (eh->e_type != ET_REL || eh->e_shstrndx >= eh->e_shnum) return false;
-    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
-    const Elf64_Shdr *ss = &sh[eh->e_shstrndx];
-    if (ss->sh_offset > map_len || ss->sh_size > map_len - ss->sh_offset ||
-        ss->sh_size == 0 || base[ss->sh_offset + ss->sh_size - 1] != '\0')
+    return eh->e_type == ET_REL &&
+           section_named(base, map_len, eh, ".modinfo") != NULL;
+}
+
+// ---- separate debug files ----
+//
+// Fedora's debuginfo split moves .riscv.attributes, with .comment, out of
+// the shipped binary and into its -debuginfo file, which leaves 123 of
+// the 126 binaries surveyed declaring nothing. The debug file is found
+// the way gdb finds it: by build ID under the debug directory, then by
+// .gnu_debuglink beside the binary, in its .debug/, and under the debug
+// directory. A candidate counts only if its build ID matches, or failing
+// that its CRC does -- a stale debug file would declare the wrong arch.
+
+static const char *debug_dir = "/usr/lib/debug";
+
+typedef struct {
+    const uint8_t *base;
+    size_t len;
+} mapped_file;
+
+static bool map_riscv_elf(const char *path, mapped_file *m)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    void *b = MAP_FAILED;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size >= (off_t)sizeof(Elf64_Ehdr))
+        b = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (b == MAP_FAILED) return false;
+    size_t len = (size_t)st.st_size;
+    const Elf64_Ehdr *eh = b;
+    if (memcmp(b, ELFMAG, SELFMAG) != 0 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_RISCV ||
+        eh->e_shoff > len ||
+        (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr) > len - eh->e_shoff) {
+        munmap(b, len);
         return false;
-    const char *shstr = (const char *)(base + ss->sh_offset);
-    for (unsigned i = 0; i < eh->e_shnum; i++)
-        if (sh[i].sh_name < ss->sh_size &&
-            strcmp(shstr + sh[i].sh_name, ".modinfo") == 0)
+    }
+    m->base = b;
+    m->len = len;
+    return true;
+}
+
+// The descriptor of the NT_GNU_BUILD_ID note.
+static const uint8_t *build_id(const uint8_t *base, size_t map_len,
+                               const Elf64_Ehdr *eh, size_t *len)
+{
+    const Elf64_Shdr *s = section_named(base, map_len, eh,
+                                        ".note.gnu.build-id");
+    if (!s || s->sh_size < 16) return NULL;
+    const uint8_t *p = base + s->sh_offset;
+    uint32_t namesz, descsz, type;
+    memcpy(&namesz, p, 4);
+    memcpy(&descsz, p + 4, 4);
+    memcpy(&type, p + 8, 4);
+    if (type != 3 || namesz != 4 || memcmp(p + 12, "GNU", 4) != 0 ||
+        descsz == 0 || descsz > s->sh_size - 16)
+        return NULL;
+    *len = descsz;
+    return p + 16;
+}
+
+// The CRC-32 .gnu_debuglink carries: zlib's, over the whole debug file.
+static uint32_t debuglink_crc(const uint8_t *p, size_t n)
+{
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    uint32_t c = 0xffffffffu;
+    while (n--) c = table[(c ^ *p++) & 0xff] ^ (c >> 8);
+    return c ^ 0xffffffffu;
+}
+
+// Tag_RISCV_arch from the debug file CAND, copied into OUT. ID is the
+// binary's build ID, or NULL; CRC is the debuglink's, or NULL when CAND
+// came from the build ID and so must match it.
+static bool debug_candidate(const char *cand, const uint8_t *id, size_t idlen,
+                            const uint32_t *crc, char *out, size_t out_len)
+{
+    mapped_file d;
+    if (!map_riscv_elf(cand, &d)) return false;
+    const Elf64_Ehdr *deh = (const Elf64_Ehdr *)d.base;
+    size_t dlen;
+    const uint8_t *did = build_id(d.base, d.len, deh, &dlen);
+    bool same_id = id && did && dlen == idlen && memcmp(id, did, idlen) == 0;
+    bool ok = crc ? (id && did ? same_id
+                               : debuglink_crc(d.base, d.len) == *crc)
+                  : same_id;
+    const char *arch = ok ? find_arch_string(d.base, d.len, deh) : NULL;
+    ok = arch && strlen(arch) < out_len;
+    if (ok) strcpy(out, arch);
+    munmap((void *)d.base, d.len);
+    return ok;
+}
+
+// The arch the binary's separate debug file declares, copied into ARCH;
+// the file's path goes in FOUND. False when there is none to be had.
+static bool debug_arch_string(const char *path, const uint8_t *base,
+                              size_t map_len, const Elf64_Ehdr *eh,
+                              char *arch, size_t arch_len,
+                              char *found, size_t found_len)
+{
+    if (!debug_dir[0]) return false;
+    size_t idlen = 0;
+    const uint8_t *id = build_id(base, map_len, eh, &idlen);
+    if (id && idlen >= 2) {
+        int n = snprintf(found, found_len, "%s/.build-id/%02x/", debug_dir,
+                         id[0]);
+        for (size_t i = 1; i < idlen && n > 0 && (size_t)n < found_len; i++)
+            n += snprintf(found + n, found_len - n, "%02x", id[i]);
+        if (n > 0 && (size_t)n < found_len &&
+            (size_t)snprintf(found + n, found_len - n, ".debug") <
+                found_len - n &&
+            debug_candidate(found, id, idlen, NULL, arch, arch_len))
             return true;
+    }
+
+    const Elf64_Shdr *s = section_named(base, map_len, eh, ".gnu_debuglink");
+    if (!s) return false;
+    const char *name = (const char *)(base + s->sh_offset);
+    size_t nlen = strnlen(name, s->sh_size);
+    size_t crc_at = (nlen + 4) & ~(size_t)3;
+    if (nlen == 0 || nlen == s->sh_size || crc_at + 4 > s->sh_size ||
+        strchr(name, '/'))
+        return false;
+    uint32_t crc;
+    memcpy(&crc, base + s->sh_offset + crc_at, 4);
+
+    // The binary's own directory, with symlinks resolved as gdb does.
+    char *real = realpath(path, NULL);
+    const char *p = real ? real : path;
+    const char *slash = strrchr(p, '/');
+    char dir[4096];
+    int dn = slash ? snprintf(dir, sizeof dir, "%.*s", (int)(slash - p), p)
+                   : snprintf(dir, sizeof dir, ".");
+    free(real);
+    if (dn < 0 || (size_t)dn >= sizeof dir) return false;
+    const char *forms[] = { "%s%s/%s", "%s%s/.debug/%s", "%s%s/%s" };
+    for (int k = 0; k < 3; k++) {
+        const char *root = k == 2 ? debug_dir : "";
+        // Under the debug directory the path is the binary's absolute one.
+        if (k == 2 && dir[0] != '/') break;
+        int n = snprintf(found, found_len, forms[k], root, dir, name);
+        if (n > 0 && (size_t)n < found_len &&
+            debug_candidate(found, id, idlen, &crc, arch, arch_len))
+            return true;
+    }
     return false;
 }
 
@@ -1329,6 +1499,12 @@ static int scan_file(csh handle, const char *path)
         rc = -1;
     } else {
         const char *arch = find_arch_string(base, map_len, eh);
+        char debug_arch[4096], debug_path[4096];
+        bool from_debug = !arch &&
+            debug_arch_string(path, base, map_len, eh, debug_arch,
+                              sizeof debug_arch, debug_path,
+                              sizeof debug_path);
+        if (from_debug) arch = debug_arch;
         image im = { base, map_len, eh };
         // Read once per file rather than per finding: validating it is
         // a walk of every entry.
@@ -1435,6 +1611,9 @@ static int scan_file(csh handle, const char *path)
                     printf("note: %s: no RISC-V arch attributes; "
                            "extension-gated checks left unrestricted "
                            "(pass -m to pin)\n", path);
+                else if (from_debug && !json_mode)
+                    printf("note: %s: arch attributes read from %s\n", path,
+                           debug_path);
             }
             riscvlint_state_set_extensions(state, effective);
             riscvlint_state_set_audits(state, audits);
@@ -1452,6 +1631,11 @@ static int scan_file(csh handle, const char *path)
                     putchar('"');
                 } else {
                     fputs("null", stdout);
+                }
+                if (from_debug) {
+                    fputs(", \"debug_file\": \"", stdout);
+                    json_puts(debug_path);
+                    putchar('"');
                 }
                 printf(", \"extensions\": \"%s\",\n  \"findings\": [\n",
                        source);
@@ -1577,6 +1761,7 @@ enum option_id {
     OPT_CONSTANTS,
     OPT_JSON,
     OPT_ASSUME,
+    OPT_DEBUG_DIR,
     OPT_ENABLE,
     OPT_HELP,
 };
@@ -1611,6 +1796,9 @@ static const struct option_spec options[] = {
     {OPT_ASSUME, "-m", "--assume", "EXT",
      "the target has EXT: zba, zbb, zbs, zcb, zfa, zilx, zibi,\n"
      "zacas or c; rva20, rva22 and rva23 name a profile"},
+    {OPT_DEBUG_DIR, NULL, "--debug-dir", "DIR",
+     "where separate debug files live (default /usr/lib/debug;\n"
+     "empty for none)"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
      "also run the imm or const audit"},
     {OPT_HELP, "-h", "--help", NULL,
@@ -1722,6 +1910,9 @@ int main(int argc, char **argv)
             have_forced = true;
             break;
         }
+        case OPT_DEBUG_DIR:
+            debug_dir = value;
+            break;
         case OPT_ENABLE: {
             unsigned a;
             if (!riscvlint_parse_audit_name(value, &a)) {

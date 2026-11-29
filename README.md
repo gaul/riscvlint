@@ -265,8 +265,13 @@ except a handful of `jalr ra,0(ra)` that were already two.
   string that is present and does not name the extension. A kernel
   module, marked by `.modinfo`, declares none either, but its baseline is
   known: it is linted as rv64ima, plus C when `e_flags` records it, since
-  the kernel reaches Zb* and the rest only through alternatives. When the
-  set had to be assumed rather than read, the run says so.
+  the kernel reaches Zb* and the rest only through alternatives. A
+  binary whose attributes went to a separate debug file, as Fedora's
+  debuginfo split sends them, is read through that file when it is
+  installed: found by build ID under `--debug-dir` (`/usr/lib/debug`),
+  then by `.gnu_debuglink`, and used only if its build ID or CRC
+  matches. When the set had to be assumed rather than read, the run says
+  so.
 
 * **li + mul foldable to shNadd** -- `li rc,{3,5,9}` + `mul rd,rx,rc`
   multiplies by a small constant in two instructions, one of which exists
@@ -2009,6 +2014,7 @@ files.
 | `-c`, `--constants` | also report the constants the code builds, by cost |
 | `--json` | the findings as a JSON document on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `zba`, `zbb`, `zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas` or `c`; `rva20`, `rva22` and `rva23` name a profile |
+| `--debug-dir DIR` | where separate debug files live, for a binary whose arch attributes are there (default `/usr/lib/debug`; empty for none) |
 | `-a AUDIT`, `--enable AUDIT` | also run the `imm` or `const` audit |
 | `-h`, `--help` | print this table |
 
@@ -2613,9 +2619,11 @@ Two fields armlint has no counterpart for. `arch` is the object's
 `Tag_RISCV_arch` string, or `null` where it declares none, and
 `extensions` is how the gate was decided -- `declared`, `forced` (`-m`
 was given), `kernel` (a kernel module's baseline) or `unrestricted` (no
-attributes and no `-m`). These carry what the human report's `note:`
-lines say, and a gated finding means nothing without them: a Zcb finding against an object that declares no
-Zcb is the answer to "what would rebuilding buy me", not a defect.
+attributes and no `-m`). When the string came from a separate debug
+file, `debug_file` names it. These carry what the human report's
+`note:` lines say, and a gated finding means nothing without them: a
+Zcb finding against an object that declares no Zcb is the answer to
+"what would rebuilding buy me", not a defect.
 
 An audit finding (`-a`) carries four more: `audit` (`imm` or `const`),
 `class` (the consumer class as the by-value tables name it), `width`

@@ -158,6 +158,67 @@ else
     bad "the default still prints the summary"
 fi
 
+# A separate debug file. Fedora's debuginfo split leaves the shipped
+# binary without .riscv.attributes, so riscvlint reads the arch from the
+# debug file, found by build ID under --debug-dir or by .gnu_debuglink.
+# The code is a slli + add that Zba folds to sh2add: reported when the
+# arch is unknown, not when the debug file says plain rv64gc.
+NOATTR="-mllvm -riscv-add-build-attributes=false"
+code='\t.text\n\tslli\ts0, t2, 2\n\tadd\ts0, s0, t2\n\tret\n'
+bid() { printf '\t.section .note.gnu.build-id,"a",@note\n\t.p2align 2\n\t.4byte 4, 8, 3\n\t.asciz "GNU"\n\t.byte %s\n' "$1"; }
+ID_A='0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89'
+ID_B='0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x88'
+mkdir -p "$WORK/dd/.build-id/ab" "$WORK/dl" "$WORK/bad"
+{ printf "$code"; bid "$ID_A"; } > "$WORK/bid.s"
+$CC $CC_FLAGS $NOATTR -c -o "$WORK/bid.o" "$WORK/bid.s"
+$CC $CC_FLAGS -c -o "$WORK/dd/.build-id/ab/cdef0123456789.debug" "$WORK/bid.s"
+# B's debug file sits at A's path, so its build ID disagrees.
+{ printf "$code"; bid "$ID_B"; } > "$WORK/bidb.s"
+mkdir -p "$WORK/ddb/.build-id/ab"
+$CC $CC_FLAGS -c -o "$WORK/ddb/.build-id/ab/cdef0123456789.debug" "$WORK/bidb.s"
+# The debuglink names a file beside the binary, with its CRC.
+printf "$code" > "$WORK/code.s"
+$CC $CC_FLAGS -c -o "$WORK/dl/prog.debug" "$WORK/code.s"
+cp "$WORK/dl/prog.debug" "$WORK/bad/prog.debug"
+crc=$(python3 -c 'import sys, zlib; print(zlib.crc32(open(sys.argv[1], "rb").read()))' "$WORK/dl/prog.debug")
+link() { printf "$code"; printf '\t.section .gnu_debuglink,"",@progbits\n\t.asciz "prog.debug"\n\t.p2align 2\n\t.4byte %s\n' "$1"; }
+link "$crc" > "$WORK/link.s"
+$CC $CC_FLAGS $NOATTR -c -o "$WORK/dl/prog" "$WORK/link.s"
+link $((crc ^ 1)) > "$WORK/badlink.s"
+$CC $CC_FLAGS $NOATTR -c -o "$WORK/bad/prog" "$WORK/badlink.s"
+
+debug_case()
+{
+    desc=$1 want=$2
+    shift 2
+    "$ROOT/riscvlint" "$@" > "$WORK/out" 2>&1 || true
+    case $want in
+    read:*)  grep -q "arch attributes read from .*${want#read:}" "$WORK/out" &&
+             ! grep -q 'foldable to shNadd' "$WORK/out" ;;
+    unrestricted) grep -q 'no RISC-V arch attributes' "$WORK/out" &&
+             grep -q 'foldable to shNadd' "$WORK/out" ;;
+    esac
+    if [ $? = 0 ]; then ok "$desc"; else bad "$desc" "$(cat "$WORK/out")"; fi
+}
+debug_case "no debug file: unrestricted" unrestricted \
+    -v --debug-dir "$WORK/none" "$WORK/bid.o"
+debug_case "debug file by build ID" read:dd/.build-id/ab/cdef0123456789.debug \
+    -v --debug-dir "$WORK/dd" "$WORK/bid.o"
+debug_case "build ID that disagrees: ignored" unrestricted \
+    -v --debug-dir "$WORK/ddb" "$WORK/bid.o"
+debug_case "--debug-dir '' turns the lookup off" unrestricted \
+    -v --debug-dir= "$WORK/bid.o"
+debug_case "debug file by .gnu_debuglink" read:dl/prog.debug \
+    -v --debug-dir "$WORK/none" "$WORK/dl/prog"
+debug_case "debuglink CRC that disagrees: ignored" unrestricted \
+    -v --debug-dir "$WORK/none" "$WORK/bad/prog"
+"$ROOT/riscvlint" --json --debug-dir "$WORK/dd" "$WORK/bid.o" > "$WORK/out" 2>&1 || true
+if grep -q '"debug_file": ".*cdef0123456789.debug", "extensions": "declared"' "$WORK/out"; then
+    ok "--json names the debug file"
+else
+    bad "--json names the debug file" "$(head -2 "$WORK/out")"
+fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
