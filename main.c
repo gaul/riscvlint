@@ -83,6 +83,9 @@ typedef struct {
     int64_t  r_addend;
 } Elf64_Rela;
 
+#define R_RISCV_CALL     18
+#define R_RISCV_CALL_PLT 19
+
 // ---- Tag_RISCV_arch ----
 //
 // The build attributes say which extensions the object was compiled for.
@@ -1183,10 +1186,18 @@ static void scan_section(csh handle, riscvlint_state *state,
             continue;
         const Elf64_Rela *r = (const Elf64_Rela *)(base + sh[i].sh_offset);
         size_t n = sh[i].sh_size / sh[i].sh_entsize;
-        uint64_t *offs = malloc(n * sizeof *offs);
+        // R_RISCV_CALL and R_RISCV_CALL_PLT sit on the auipc but patch
+        // the jalr after it too.
+        uint64_t *offs = malloc(2 * n * sizeof *offs);
         if (!offs) continue;
-        for (size_t j = 0; j < n; j++) offs[j] = r[j].r_offset;
-        riscvlint_state_set_relocs(state, offs, n);
+        size_t m = 0;
+        for (size_t j = 0; j < n; j++) {
+            uint32_t type = (uint32_t)r[j].r_info;
+            offs[m++] = r[j].r_offset;
+            if (type == R_RISCV_CALL || type == R_RISCV_CALL_PLT)
+                offs[m++] = r[j].r_offset + 4;
+        }
+        riscvlint_state_set_relocs(state, offs, m);
         free(offs);
     }
 

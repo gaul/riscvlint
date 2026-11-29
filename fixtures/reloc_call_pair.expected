@@ -1,0 +1,10 @@
+instruction compressible to a base C form at offset: 0x10: -> c.jalr (4 -> 2 bytes) (1 instructions)
+  jalr a0
+
+instruction compressible to a base C form at offset: 0x14: -> c.jr (4 -> 2 bytes) (1 instructions)
+  ret 
+
+Optimization opportunities by type:
+       2  instruction compressible to a base C form
+
+2 optimization opportunities in 6 instructions
