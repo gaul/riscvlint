@@ -142,6 +142,8 @@
 // Usage: rwfuzz [-n PROGRAMS] [-s SEED] MODE
 //   -n  programs to generate (default 100000)
 //   -s  seed, mixed into the fixed default one (default 0)
+// A report names its program, counted from 0, and is flushed as it is
+// made; `-n` one past it with the same seed ends on that program.
 // Exit status: 0 when every finding was applied and matched; 1 on a
 // mismatch, on a finding the harness could not apply (a rendering it
 // no longer reads would otherwise drop out of the test silently), or on
@@ -4752,8 +4754,9 @@ int main(int argc, char **argv)
             if (!advice(&gen, h, mode->titles[h->title], &ed)) {
                 unapplied++;
                 if (unapplied <= 5) {
-                    printf("could not apply: %s: %s\n",
+                    printf("could not apply: program %ld: %s: %s\n", it,
                            mode->titles[h->title], h->text);
+                    fflush(stdout);
                 }
                 continue;
             }
@@ -4769,10 +4772,11 @@ int main(int argc, char **argv)
                 if (mismatches <= 5) {
                     char heading[256];
                     snprintf(heading, sizeof heading,
-                             "SIDE ENTRY: %s: %s", mode->titles[h->title],
-                             h->text);
+                             "SIDE ENTRY: program %ld: %s: %s", it,
+                             mode->titles[h->title], h->text);
                     dump(&gen, heading, h->slot,
                          h->slot + (int)h->count - 1);
+                    fflush(stdout);
                 }
                 continue;
             }
@@ -4789,7 +4793,8 @@ int main(int argc, char **argv)
                 per_title_bad[h->title]++;
                 if (mismatches <= 5) {
                     char heading[256];
-                    snprintf(heading, sizeof heading, "MISMATCH: %s: %s%s",
+                    snprintf(heading, sizeof heading,
+                             "MISMATCH: program %ld: %s: %s%s", it,
                              mode->titles[h->title], h->text,
                              reserved ? " (writes gp or tp)" : "");
                     if (reserved) {
@@ -4800,6 +4805,7 @@ int main(int argc, char **argv)
                         dump_mismatch(&alt, heading, h->slot,
                                       h->slot + (int)h->count - 1, t);
                     }
+                    fflush(stdout);
                 }
             }
         }
