@@ -7369,6 +7369,10 @@ static void test_cross_jump(csh handle)
     CHECK(strcmp(f.replacement, "one copy of the 1-instruction tail before "
                                 "0x1024 for 2 jumps (8 -> 4 bytes)") == 0);
     CHECK(f.insn_count == 3 && f.address == 0x1000);
+    // Not when the tail names the veneer's register, which its auipc
+    // would write before the tail ran.
+    veneer[0] = veneer[3] = 0x000f8513u;         // mv a0,t6
+    CHECK(run_words(handle, check_cross_jump, veneer, 11, 0x1000, NULL) == 0);
 
     // Compressed: c.li a0,1 + c.j twice, to a label after a `ret`.
     uint8_t rvc[] = { 0x05, 0x45, 0x29, 0xa0,      // c.li a0,1; c.j +10

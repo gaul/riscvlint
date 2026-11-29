@@ -8000,10 +8000,20 @@ bool check_cross_jump(riscvlint_state *state, const cs_insn *insn,
     // tail below its top, or to the jump itself, would run only part of
     // it once the tail is at the label. Only the finished tail's top may
     // be a target.
+    // A veneer's auipc runs before the tail once the tail is at the
+    // label, so the tail must not name the register it writes.
     uint64_t *tops = malloc(n * sizeof *tops);
     if (!tops) return false;
-    for (size_t i = 0; i < n; i++)
-        tops[i] = state->vaddr + (state->preds[first + i].site & ~1u);
+    uint32_t vregs = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t site = state->preds[first + i].site, wv;
+        unsigned vrd;
+        int64_t vhi;
+        tops[i] = state->vaddr + (site & ~1u);
+        if ((site & 1u) && riscvlint_word_at(state, tops[i], &wv) &&
+            rv_decode_auipc(wv, &vrd, &vhi))
+            vregs |= 1u << vrd;
+    }
     unsigned k = 0, tail_bytes = 0;
     while (k < CROSS_TAIL) {
         unsigned len0 = 0;
@@ -8025,6 +8035,9 @@ bool check_cross_jump(riscvlint_state *state, const cs_insn *insn,
                 ok = false;
                 break;
             }
+            for (unsigned r = 1; r < 32 && ok; r++)
+                if ((vregs >> r & 1u) && rv_may_name(wq, len, r)) ok = false;
+            if (!ok) break;
             if (i == 0) {
                 len0 = len;
                 w0 = wq;
