@@ -1586,6 +1586,53 @@ later store after the load behind its condition, and `czero` does not.
 C never promised that ordering; a kernel's control dependencies rely on
 it.
 
+### LR/SC loops outside the constrained form, and the stack below sp -- 4 and 2
+
+Two correctness audits rather than rewrites, sized before either was
+written. The spec guarantees an LR/SC loop eventually succeeds only if
+it is at most 16 sequential instructions, base I between `lr` and `sc`
+and in the retry code, with no load, store, `jalr`, fence, system
+instruction or backward transfer but the retry. The psABI has no red
+zone and aligns sp to 16 bytes at a call. `candscan` pairs each `lr`
+with the next `sc` and its retry branch, and tracks `addi sp,sp,K` and
+sp-based accesses linearly. The two surveys' 126 binaries each:
+
+| | Ubuntu 26.10 | Fedora 45 |
+|---|---:|---:|
+| `lr` | 62,386 | 63,690 |
+| retry loop, constrained | 39,525 | 40,484 |
+| backward conditional branch between `lr` and `sc` | 8,641 | 8,969 |
+| loop over 16 instructions | 4 | 4 |
+| `lr` with no `sc` | 14,216 | 14,233 |
+| store below sp, reserved within 8 | 68,824 | 68,349 |
+| `addi sp` not a multiple of 16 | 121,980 | 120,124 |
+| call with sp misaligned | 57,997 | 57,017 |
+| load below sp | 14 | 19 |
+| store below sp, never reserved | 2 | 0 |
+
+The four long loops are libnode's: V8's sub-word compare-exchange, 18
+instructions from `lr.w` to the retry, with 20 more at exactly 16. The
+backward branch is the compare-fail exit to a label ahead of the `lr`,
+WebKit's and libxul's for the most part; no `sc` runs when it is taken,
+so it is not a retry that could starve. Every unpaired `lr` is Go's
+atomic load, `lr.w.aq a0,(a0); ret`. No pair has a load, a store, a
+`jalr`, an instruction outside base I, or an `sc` of another width or
+address.
+
+The stack rows are conventions, not bugs. Go stores ra below sp and
+then reserves, moves sp by 8, and takes signals on another stack; the
+rest of the alignment rows are libnode's, V8's builtins pushing 8 bytes
+at a time. What is left is Ubuntu's libmozjs, two loops incrementing a
+counter at `-0x70(sp)` with nothing reserved, not traced to source; the
+loads in libxul, of which the three in the corpus copy are a
+`LinkedList` sentinel on the stack, read as an element at `-8(sp)` on
+a path its sentinel flag never takes; and four in each Go runtime,
+around raw syscalls.
+
+Neither became an audit: an LR/SC audit would report V8's four and the
+exit branch, and a stack audit needs Go and V8 excluded to say
+anything. The JIT corpora were not scanned.
+
 ### The guides' other recommendations -- six shapes, none worth a check
 
 The ISA manual's non-normative advice and RISE's RISC-V Optimization

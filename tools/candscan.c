@@ -787,6 +787,99 @@ typedef struct {
 } czrec;
 static uint64_t czbytes;
 
+// One instruction of the LR/SC window: what the constrained-loop rule
+// holds against it.
+enum { LB_LOAD = 1, LB_STORE = 2, LB_NONBASE = 4, LB_JALR = 8, LB_SYS = 16,
+       LB_BACK = 32, LB_BACKJ = 64 };
+typedef struct { uint64_t addr; long idx; unsigned bad; char mn[16]; } lrent;
+#define LRRING 32
+static lrent lring[LRRING];
+static struct {
+    bool live; uint64_t addr; long idx; int w, base; bool basemod;
+    unsigned bad; char badmn[16];
+} lrs;
+static struct {
+    bool live; uint64_t addr, lraddr; long idx, lridx;
+    unsigned bad, rbad; char badmn[16]; bool mismatch;
+} scs;
+
+static const char *const BASE_I[] = {
+    "add", "addi", "addw", "addiw", "sub", "subw", "and", "andi", "or",
+    "ori", "xor", "xori", "sll", "slli", "sllw", "slliw", "srl", "srli",
+    "srlw", "srliw", "sra", "srai", "sraw", "sraiw", "slt", "slti", "sltu",
+    "sltiu", "lui", "auipc", "li", "mv", "nop", "not", "neg", "negw",
+    "sext.w", "seqz", "snez", "sltz", "sgtz", "zext.b", "beq", "bne", "blt",
+    "bge", "bltu", "bgeu", "beqz", "bnez", "blez", "bgez", "bltz", "bgtz",
+    "bgt", "ble", "bgtu", "bleu", "j", "jal", "addi16sp", "addi4spn", NULL};
+
+static void lr_emit(bool loop, long len)
+{
+    char key[96];
+    unsigned bad = scs.bad | (loop ? scs.rbad : 0);
+    static const struct { unsigned f; const char *s; } why[] = {
+        {LB_LOAD, "a load"}, {LB_STORE, "a store"}, {LB_JALR, "a jalr"},
+        {LB_SYS, "a fence or system instruction"},
+        {LB_BACK, "a backward conditional branch"},
+        {LB_BACKJ, "a backward jump"}};
+    for (size_t i = 0; i < sizeof why / sizeof *why; i++)
+        if (bad & why[i].f) {
+            snprintf(key, sizeof key, "lrsc|violation|%s", why[i].s);
+            bump(key, -1); show(key, scs.lraddr, scs.addr + 12);
+        }
+    if (bad & LB_NONBASE) {
+        snprintf(key, sizeof key, "lrsc|violation|outside base I: %s",
+                 scs.badmn);
+        bump(key, -1); show(key, scs.lraddr, scs.addr + 12);
+    }
+    if (scs.mismatch) {
+        bad |= 256;
+        bump("lrsc|violation|sc width or address differs from lr", -1);
+        show("lrsc|violation|sc width or address differs from lr",
+             scs.lraddr, scs.addr + 12);
+    }
+    if (loop && len > 16) {
+        bad |= 512;
+        bump("lrsc|violation|loop over 16 instructions", -1);
+        show("lrsc|violation|loop over 16 instructions", scs.lraddr,
+             scs.addr + 12);
+    }
+    if (loop) {
+        if (len > 16) snprintf(key, sizeof key, "lrsc|looplen|over 16");
+        else snprintf(key, sizeof key, "lrsc|looplen|%02ld", len);
+        bump(key, -1);
+    }
+    snprintf(key, sizeof key, "lrsc|TOTAL|%s, %s",
+             loop ? "retry loop" : "no retry branch within 8",
+             bad ? "violating" : "constrained");
+    bump(key, -1); show(key, scs.lraddr, scs.addr + 12);
+    scs.live = false;
+}
+
+// sp bookkeeping for the stack probe.
+static struct { long idx; int64_t disp; uint64_t addr; } sppend[8];
+static int nsppend;
+static struct { long idx; int64_t k; } sprel;
+static int spmis;
+
+static void sp_flush(long idx, bool reserve, int64_t k)
+{
+    int n = 0;
+    for (int i = 0; i < nsppend; i++) {
+        if (reserve && k <= sppend[i].disp) {
+            bump("stack|below sp|store, then reserved within 8", -1);
+            show("stack|below sp|store, then reserved within 8",
+                 sppend[i].addr, sppend[i].addr + 20);
+        } else if (reserve || idx - sppend[i].idx > 8 || idx < 0) {
+            bump("stack|below sp|store, never reserved", -1);
+            show("stack|below sp|store, never reserved", sppend[i].addr,
+                 sppend[i].addr + 20);
+        } else {
+            sppend[n++] = sppend[i];
+        }
+    }
+    nsppend = n;
+}
+
 static void scan_section(csh handle, const char *path, const uint8_t *code,
                          size_t size, uint64_t vaddr)
 {
@@ -806,6 +899,9 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
     uint64_t prev_cb_addr = 0, prev_cb_tgt = 0;
     unsigned prev_cb_size = 0;
     czrec czp = {CZ_OTHER}, czb = {CZ_OTHER};
+    char key_lr[96];
+    lrs.live = scs.live = false; nsppend = 0; sprel.idx = 0; spmis = 0;
+    memset(lring, 0, sizeof lring);
     creset();
     memset(cgen, 0, sizeof cgen);
 
@@ -816,6 +912,9 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
             total_undecodable++;
             creset();
             czp.kind = czb.kind = CZ_OTHER;
+            lrs.live = false;
+            if (scs.live) lr_emit(false, 0);
+            sp_flush(-1, false, 0); sprel.idx = 0; spmis = 0;
             continue;
         }
         total_insns++;
@@ -1698,6 +1797,183 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
             }
             czp = czb;
             czb = cur;
+        }
+
+        // ---- LR/SC: is this the loop the spec guarantees terminates? ----
+        //
+        // A constrained loop is at most 16 sequential instructions, base I
+        // only between lr and sc and in the retry code, with no load,
+        // store, jalr, fence, system instruction or backward transfer but
+        // the retry itself, and an sc of the lr's width and address.
+        {
+            const char *mm = strncmp(m, "c.", 2) ? m : m + 2;
+            bool islr = !strncmp(mm, "lr.", 3), issc = !strncmp(mm, "sc.", 3);
+            bool cb = is_cond_branch(insn);
+            bool hastgt = cb || !strcmp(mm, "j") || !strcmp(mm, "jal");
+            uint64_t tgt = hastgt ? branch_target(insn) : 0;
+            unsigned b = 0;
+            bool mst = false, mfp = false;
+            bool hasmem = false;
+            const cs_riscv *ra = &insn->detail->riscv;
+            for (int i = 0; i < ra->op_count; i++)
+                if (ra->operands[i].type == RISCV_OP_MEM) hasmem = true;
+            if (islr || issc) {
+                ;
+            } else if (mem_width(mm, &mst, &mfp)) {
+                b = mst ? LB_STORE : LB_LOAD;
+            } else if (hasmem) {
+                b = (mm[0] == 's' || !strncmp(mm, "fs", 2) ||
+                     !strncmp(mm, "vs", 2)) ? LB_STORE : LB_LOAD;
+            } else if (!strcmp(mm, "jalr") || !strcmp(mm, "jr") ||
+                       !strcmp(mm, "ret")) {
+                b = LB_JALR;
+            } else if (!strncmp(mm, "fence", 5) || !strcmp(mm, "ecall") ||
+                       !strcmp(mm, "ebreak") || !strncmp(mm, "csr", 3) ||
+                       !strcmp(mm, "unimp") || !strcmp(mm, "pause")) {
+                b = LB_SYS;
+            } else if (!mn_in(mm, BASE_I)) {
+                b = LB_NONBASE;
+            }
+            if (hastgt && tgt <= here) b |= cb ? LB_BACK : LB_BACKJ;
+
+            if (scs.live) {
+                if (hastgt && tgt <= scs.lraddr) {
+                    long len = 99;
+                    for (int i = 0; i < LRRING; i++)
+                        if (lring[i].addr == tgt && idx - lring[i].idx < LRRING)
+                            len = idx - lring[i].idx + 1;
+                    // the setup the retry re-runs ahead of the lr
+                    for (int i = 0; i < LRRING; i++)
+                        if (lring[i].addr >= tgt && lring[i].addr < scs.lraddr &&
+                            idx - lring[i].idx < LRRING && lring[i].bad) {
+                            if ((lring[i].bad & LB_NONBASE) && !scs.badmn[0])
+                                snprintf(scs.badmn, sizeof scs.badmn, "%.15s",
+                                         lring[i].mn);
+                            scs.rbad |= lring[i].bad;
+                        }
+                    lr_emit(true, len);
+                } else if (idx - scs.idx > 8 || islr || uncond_transfer(insn)) {
+                    lr_emit(false, 0);
+                } else {
+                    if ((b & LB_NONBASE) && !scs.badmn[0])
+                        snprintf(scs.badmn, sizeof scs.badmn, "%.15s", mm);
+                    scs.rbad |= b;
+                }
+            }
+            if (issc) {
+                int w = mm[3] == 'w' ? 4 : 8;
+                int base = -2;
+                for (int i = 0; i < ra->op_count; i++)
+                    if (ra->operands[i].type == RISCV_OP_MEM)
+                        base = reg_slot(ra->operands[i].mem.base);
+                if (!lrs.live) {
+                    bump("lrsc|unpaired|sc, no lr in the 24 before it", -1);
+                    show("lrsc|unpaired|sc, no lr in the 24 before it",
+                         here - 16, here);
+                } else {
+                    if (scs.live) lr_emit(false, 0);
+                    scs.live = true; scs.addr = here; scs.idx = idx;
+                    scs.lraddr = lrs.addr; scs.lridx = lrs.idx;
+                    scs.bad = lrs.bad; scs.rbad = 0;
+                    memcpy(scs.badmn, lrs.badmn, sizeof scs.badmn);
+                    scs.mismatch = w != lrs.w || lrs.basemod ||
+                                   (base != -2 && base != lrs.base);
+                    snprintf(key_lr, sizeof key_lr, "lrsc|gap|lr to sc %02ld",
+                             idx - lrs.idx > 16 ? 17 : idx - lrs.idx);
+                    bump(key_lr, -1);
+                }
+                lrs.live = false;
+            } else if (lrs.live) {
+                if (islr || uncond_transfer(insn) || idx - lrs.idx > 24) {
+                    const char *k = islr ? "lrsc|unpaired|lr, another lr first"
+                        : idx - lrs.idx > 24 ? "lrsc|unpaired|lr, no sc within 24"
+                        : "lrsc|unpaired|lr, block ends first";
+                    bump(k, -1); show(k, lrs.addr, here);
+                    lrs.live = false;
+                } else {
+                    if ((b & LB_NONBASE) && !lrs.badmn[0])
+                        snprintf(lrs.badmn, sizeof lrs.badmn, "%.15s", mm);
+                    lrs.bad |= b;
+                    for (int i = 0; i < nw; i++)
+                        if (reg_slot(rw[i]) == lrs.base) lrs.basemod = true;
+                }
+            }
+            if (islr) {
+                memset(&lrs, 0, sizeof lrs);
+                lrs.live = true; lrs.addr = here; lrs.idx = idx;
+                lrs.w = mm[3] == 'w' ? 4 : 8;
+                lrs.base = -2;
+                for (int i = 0; i < ra->op_count; i++)
+                    if (ra->operands[i].type == RISCV_OP_MEM)
+                        lrs.base = reg_slot(ra->operands[i].mem.base);
+                bump("lrsc|lr", -1);
+            }
+            lrent *e = &lring[idx % LRRING];
+            e->addr = here; e->idx = idx; e->bad = b;
+            snprintf(e->mn, sizeof e->mn, "%.15s", mm);
+
+            // ---- the stack: accesses below sp, and its alignment ----
+            //
+            // The psABI has no red zone, so what sits below sp is a signal
+            // handler's to overwrite, and sp is 16-byte aligned at a call.
+            bool wr_sp2 = false;
+            for (int i = 0; i < nw; i++)
+                if (reg_slot(rw[i]) == 2) wr_sp2 = true;
+            int64_t spk = 0;
+            bool spadj = false;
+            if (!strcmp(mm, "addi") && d0 == 2 && s1 == 2 && hasi2) {
+                spadj = true; spk = i2;
+            } else if (!strcmp(mm, "addi16sp") && d0 == 2) {
+                spadj = op_imm(insn, 1, &spk) || op_imm(insn, 2, &spk);
+            }
+            if (hasmem && !islr && !issc && strncmp(mm, "amo", 3)) {
+                for (int i = 0; i < ra->op_count; i++) {
+                    if (ra->operands[i].type != RISCV_OP_MEM) continue;
+                    int64_t disp = ra->operands[i].mem.disp;
+                    if (reg_slot(ra->operands[i].mem.base) != 2 || disp >= 0)
+                        continue;
+                    if (b & LB_STORE) {
+                        if (nsppend == 8) sp_flush(-1, false, 0);
+                        sppend[nsppend].idx = idx;
+                        sppend[nsppend].disp = disp;
+                        sppend[nsppend++].addr = here;
+                    } else if (sprel.idx && idx - sprel.idx <= 8 &&
+                               disp >= -sprel.k) {
+                        bump("stack|below sp|load, after a release within 8", -1);
+                        show("stack|below sp|load, after a release within 8",
+                             here, here + 8);
+                    } else {
+                        bump("stack|below sp|load, no release before it", -1);
+                        show("stack|below sp|load, no release before it",
+                             here, here + 8);
+                    }
+                }
+            }
+            if (wr_sp2) {
+                sp_flush(idx, spadj && spk < 0, spk);
+                sprel.idx = 0;
+                if (spadj) {
+                    if (spk > 0) { sprel.idx = idx; sprel.k = spk; }
+                    if (spk & 15) {
+                        snprintf(key_lr, sizeof key_lr,
+                                 "stack|adjust not a multiple of 16|mod %d",
+                                 (int)(spk & 15));
+                        bump(key_lr, -1); show(key_lr, here, here);
+                    }
+                    spmis = (spmis + (int)(spk & 15)) & 15;
+                } else {
+                    spmis = 0;
+                }
+            } else {
+                sp_flush(idx, false, 0);
+            }
+            if (uncond_transfer(insn)) {
+                sp_flush(-1, false, 0);
+                spmis = 0;
+            } else if (is_call(insn) && spmis) {
+                bump("stack|call with sp misaligned", -1);
+                show("stack|call with sp misaligned", here, here);
+            }
         }
 
         // ---- frame pointer set from sp, later used to restore it ----
