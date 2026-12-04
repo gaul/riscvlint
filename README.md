@@ -274,6 +274,14 @@ with `make tools`. [tools.md](tools.md) describes each, and the
 | `v8dump2elf.py`, `v8_*` | turn V8 code dumps into ELF objects and analyse the findings |
 | `smdump2elf.py`, `sm_*` | the same for SpiderMonkey |
 
+## Found with riscvlint
+
+Compiler changes whose commit message credits riscvlint:
+
+* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=riscvlint&type=commits)
+* LLVM: [commits](https://github.com/llvm/llvm-project/search?q=riscvlint&type=commits)
+* V8: [commits](https://github.com/v8/v8/search?q=riscvlint&type=commits)
+
 ## References
 
 * [RISC-V Instruction Set Manual](https://github.com/riscv/riscv-isa-manual) - per-instruction reference
