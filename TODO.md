@@ -1623,11 +1623,16 @@ The stack rows are conventions, not bugs. Go stores ra below sp and
 then reserves, moves sp by 8, and takes signals on another stack; the
 rest of the alignment rows are libnode's, V8's builtins pushing 8 bytes
 at a time. What is left is Ubuntu's libmozjs, two loops incrementing a
-counter at `-0x70(sp)` with nothing reserved, not traced to source; the
-loads in libxul, of which the three in the corpus copy are a
+counter at `-0x70(sp)` with nothing reserved; the loads in libxul, of which the three in the corpus copy are a
 `LinkedList` sentinel on the stack, read as an element at `-8(sp)` on
 a path its sentinel flag never takes; and four in each Go runtime,
 around raw syscalls.
+
+The libmozjs loops are ICU's `DateIntervalInfo::parseSkeleton`,
+`++skeletonFieldWidth[(int8_t)skeleton.charAt(i) - 0x41]`. `charAt`
+returns 0xffff past the end, which is index -66 of an array at
+`152(sp)`, and GCC kept that arm of the bounds check with the address
+folded. `i < length()` is the loop's own condition, so it never runs.
 
 Neither became an audit: an LR/SC audit would report V8's four and the
 exit branch, and a stack audit needs Go and V8 excluded to say
