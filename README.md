@@ -81,7 +81,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [not + and/or/xor foldable to andn/orn/xnor](checks.md#not--andorxor-foldable-to-andnornxnor) | 2 | 1 | 2,518 | 2,521 | 9,152 | all |
 | [constant loaded for an immediate operand](checks.md#constant-loaded-for-an-immediate-operand) | 2,267 | 209 | 0 | 2,476 | 7,784 | all |
 | [jump pair foldable to j](checks.md#jump-pair-foldable-to-j) | 46 | 1,973 | 12 | 2,031 | 8,124 | all |
-| [tail every jump to one label repeats](checks.md#tail-every-jump-to-one-label-repeats) | 1,035 | 119 | 430 | 1,584 | 35,132 | all |
+| [tail every jump to one label repeats](checks.md#tail-every-jump-to-one-label-repeats) | 1,035 | 119 | 430 | 1,584 | 35,114 | all |
 | [instruction with no architectural effect](checks.md#instruction-with-no-architectural-effect) | 1,223 | 63 | 282 | 1,568 | 4,394 | all |
 | [conditional branch whose operands fix its outcome](checks.md#conditional-branch-whose-operands-fix-its-outcome) | 1,460 | 19 | 23 | 1,502 | 4,028 | all |
 | [mask loaded for a zero extension](checks.md#mask-loaded-for-a-zero-extension) | 589 | 0 | 808 | 1,397 | 4,280 | all |
@@ -97,7 +97,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [pushes one stack adjustment would do](checks.md#pushes-one-stack-adjustment-would-do) | 0 | 0 | 12 | 12 | 28 | all |
 | [zero loaded for an equality branch](checks.md#zero-loaded-for-an-equality-branch) | 9 | 0 | 0 | 9 | 24 | all |
 | [slli + srli foldable to andi](checks.md#slli--srli-foldable-to-andi) | 0 | 1 | 0 | 1 | 4 | all |
-| **total** | **521,646** | **196,633** | **3,147,682** | **3,865,961** | **8,782,236** | |
+| **total** | **521,646** | **196,633** | **3,147,682** | **3,865,961** | **8,782,218** | |
 
 Do not read the total row as a result. One row is 78% of it, and that
 row is Go's assembler declining to select RVC at all, which is a

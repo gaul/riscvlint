@@ -2379,13 +2379,13 @@ reach the tail's new place and a `c.j` within 2 KiB. The finding spans
 the lowest site's tail and jump.
 
 What check_cross_jump reports over the package corpus: 1,584 labels,
-35,132 bytes -- C++ 1,035 and 28,956 bytes, Go 430 and 3,602, Rust 119
+35,114 bytes -- C++ 1,035 and 28,938 bytes, Go 430 and 3,602, Rust 119
 and 2,574 -- so the compilers' own tail merging leaves something, and
 what it leaves is the epilogue before a sibling call. GCC emits `addi
 sp,s0,-16; ld ra,8(sp); ld s0,0(sp); addi sp,sp,16` before every `j
 callee` or `tail callee` that leaves a function, after its own
 crossjumping has run, and the two LLVM builds it compiled hold 559 of
-the labels and 21,250 of the bytes: in LLVM 20 one callee is reached by
+the labels and 21,242 of the bytes: in LLVM 20 one callee is reached by
 103 such jumps, the ten-byte epilogue repeated 103 times where one copy
 before the callee would do, 1,020 bytes for one label, and a second
 label is the same. libxul's 309 are Clang's: the argument moves and

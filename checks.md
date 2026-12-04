@@ -947,7 +947,7 @@ SpiderMonkey corpus (TODO.md, entry 52) has 9,988 such labels by the
 miner's count, 787,776 bytes, 734,712 of them the bailout tail above,
 and the check has not yet been run over it. General-purpose compilers
 merge tails themselves (GCC's `-fcrossjumping`, LLVM's branch
-folding), and still the package corpus has 1,584 such labels, 35,132
+folding), and still the package corpus has 1,584 such labels, 35,114
 bytes: C++ 1,035, Go 430, Rust 119. What they missed is the epilogue
 before a sibling call. GCC's `addi sp,s0,-16; ld ra,8(sp); ld
 s0,0(sp); addi sp,sp,16` precedes every `j callee` or `tail callee`
