@@ -1457,6 +1457,39 @@ This is the shape that led to candidate 8, and it is the reason the
 family the number is large and unremarkable, and split on what the
 second instruction writes it is one dominant idiom plus nothing.
 
+### A branch on zero around a zeroing -> Zicond `czero` -- 487
+
+From corsix.org's "RISC-V Conditional Moves": `li rd,0; beqz rc,L;
+mv rd,rs; L:` is `czero.eqz rd,rs,rc`. `candscan` counts the adjacent
+shapes with no side entry: `bnez rc,L; li rd,0` (one `czero`), the same
+after `mv rd,rs` (one), `li rd,0; beqz rc,L; mv rd,rs` (one), and with
+another pure op in place of the `mv` (the op and a `czero`). The two
+surveys' 121 non-module binaries each:
+
+| | Ubuntu 26.10, RVA23 | Fedora 45, rv64gc |
+|---|---:|---:|
+| `czero` already emitted | 364,145 | 1 |
+| `bnez rc,L; li rd,0` | 310 | 886 |
+| `li rd,0; beqz rc,L; op rd,...` | 147 | 1,007 |
+| `li rd,0; beqz rc,L; mv rd,rs` | 5 | 245 |
+| `mv rd,rs; bnez rc,L; li rd,0` | 4 | 12 |
+| rd == rc, a nop or one `li`/`mv` | 21 | 15 |
+| bytes saved | 548 | 1,900 |
+
+Ubuntu's column is the miss: 487 sites in 206M instructions, half of
+them in binaries built without Zicond (libnode 146, the snap's libxul
+55) or by Go (114), whose toolchain emits 10 `czero` in all. GCC misses
+about 20 per `cc1` against some 9,000 it emits. Fedora's column is what
+an RVA23 build would take, and a compiler targeting it does that
+already. Most two-instruction sites are `c.beqz` + `c.li`, the size of
+one `czero`, so they save a branch and no bytes.
+
+Two-register selects stay out: check 42 found Zicond makes them longer.
+The post's caveat is worth keeping for any check: a branch orders every
+later store after the load behind its condition, and `czero` does not.
+C never promised that ordering; a kernel's control dependencies rely on
+it.
+
 ### The guides' other recommendations -- six shapes, none worth a check
 
 The ISA manual's non-normative advice and RISE's RISC-V Optimization

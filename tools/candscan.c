@@ -776,6 +776,17 @@ static void show(const char *key, uint64_t from, uint64_t to)
     cs_free(in, 1);
 }
 
+// One instruction of the czero window.
+enum { CZ_OTHER, CZ_ZERO, CZ_MV, CZ_BR, CZ_PURE };
+typedef struct {
+    int kind;
+    uint64_t addr, tgt;
+    unsigned size;
+    int rd, rs;           // CZ_BR: rs is the register tested against zero
+    bool istgt;
+} czrec;
+static uint64_t czbytes;
+
 static void scan_section(csh handle, const char *path, const uint8_t *code,
                          size_t size, uint64_t vaddr)
 {
@@ -794,6 +805,7 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
     bool prev_cb = false;
     uint64_t prev_cb_addr = 0, prev_cb_tgt = 0;
     unsigned prev_cb_size = 0;
+    czrec czp = {CZ_OTHER}, czb = {CZ_OTHER};
     creset();
     memset(cgen, 0, sizeof cgen);
 
@@ -803,6 +815,7 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
             p += 2; remain -= 2; addr += 2;
             total_undecodable++;
             creset();
+            czp.kind = czb.kind = CZ_OTHER;
             continue;
         }
         total_insns++;
@@ -1608,6 +1621,85 @@ static void scan_section(csh handle, const char *path, const uint8_t *code,
             prev_cb_size = insn->size;
         }
 
+        // ---- a branch on zero around a zeroing: Zicond's czero ----
+        //
+        // A  `bnez rc,L; li rd,0; L:`          -> czero.eqz rd,rd,rc
+        //    and with `mv rd,rs` before it     -> czero.eqz rd,rs,rc
+        // B  `li rd,0; beqz rc,L; mv rd,rs; L:` -> czero.eqz rd,rs,rc
+        //    with any other pure op for the mv -> op; czero.eqz rd,rd,rc
+        // beqz/bnez swap to czero.nez. No instruction skipped or kept may
+        // be a branch target but the first. czero has no compressed form.
+        {
+            const char *mm = strncmp(m, "c.", 2) ? m : m + 2;
+            czrec cur = {CZ_OTHER, here, 0, insn->size, -2, -2,
+                         (bits[off / 2 / 8] & (1u << (off / 2 % 8))) != 0};
+            int64_t iv;
+            if (d0 > 0 && ((!strcmp(mm, "li") && op_imm(insn, 1, &iv) &&
+                            iv == 0) || (!strcmp(mm, "mv") && s1 == -1))) {
+                cur.kind = CZ_ZERO; cur.rd = d0;
+            } else if (!strcmp(mm, "mv") && d0 > 0 && s1 > 0 && d0 != s1) {
+                cur.kind = CZ_MV; cur.rd = d0; cur.rs = s1;
+            } else if (!strcmp(mm, "beqz") || !strcmp(mm, "bnez") ||
+                       !strcmp(mm, "beq") || !strcmp(mm, "bne")) {
+                int rc = mm[3] == 'z' ? d0 : d0 == -1 ? s1 : s1 == -1 ? d0 : -2;
+                if (rc > 0) {
+                    cur.kind = CZ_BR; cur.rs = rc; cur.tgt = branch_target(insn);
+                }
+            } else if (!strncmp(mm, "czero.", 6)) {
+                bump("czero|existing czero", -1);
+            } else if (d0 > 0 && nw == 1 && reg_slot(rw[0]) == d0 &&
+                       mn_in(mm, PURE_DEF) && !load_size(mm)) {
+                bool reads = false;
+                for (int i = 0; i < nr; i++)
+                    if (reg_slot(rr[i]) == d0) reads = true;
+                if (!reads) { cur.kind = CZ_PURE; cur.rd = d0; }
+            }
+            char key[96];
+            const char *shape = NULL;
+            int saved = 0;
+            if (czb.kind == CZ_BR && czb.tgt == next && !cur.istgt &&
+                cur.kind == CZ_ZERO) {
+                int rd = cur.rd, rc = czb.rs;
+                if (rd == rc) {
+                    shape = "A rd==rc, a nop or li";
+                    saved = (int)(czb.size + cur.size);
+                } else if (czp.kind == CZ_MV && czp.rd == rd &&
+                           czp.rs != rc && !czb.istgt) {
+                    shape = "A mv+br+li 3->1";
+                    saved = (int)(czp.size + czb.size + cur.size) - 4;
+                } else {
+                    shape = "A br+li 2->1";
+                    saved = (int)(czb.size + cur.size) - 4;
+                }
+            } else if (czp.kind == CZ_ZERO && czb.kind == CZ_BR &&
+                       czb.tgt == next && !czb.istgt && !cur.istgt &&
+                       czb.rs != czp.rd && cur.rd == czp.rd) {
+                if (cur.kind == CZ_MV && cur.rs == czb.rs) {
+                    shape = "B selects rc itself, a mv";
+                    saved = (int)(czp.size + czb.size + cur.size) - 2;
+                } else if (cur.kind == CZ_MV) {
+                    shape = "B li+br+mv 3->1";
+                    saved = (int)(czp.size + czb.size + cur.size) - 4;
+                } else if (cur.kind == CZ_PURE) {
+                    shape = "B li+br+op 3->2";
+                    saved = (int)(czp.size + czb.size) - 4;
+                }
+            }
+            if (shape) {
+                snprintf(key, sizeof key, "czero|%s|saves %d", shape, saved);
+                bump(key, -1);
+                snprintf(key, sizeof key, "czero|TOTAL|%s", shape);
+                bump(key, -1);
+                bump("czero|BYTES", -1);
+                czbytes += saved > 0 ? (uint64_t)saved : 0;
+                show(key, shape[0] == 'A' && strstr(shape, "3->1")
+                              ? czp.addr : shape[0] == 'A' ? czb.addr
+                              : czp.addr, here);
+            }
+            czp = czb;
+            czb = cur;
+        }
+
         // ---- frame pointer set from sp, later used to restore it ----
         {
             bool wr_sp = false, wr_fp = false;
@@ -1838,7 +1930,8 @@ int main(int argc, char **argv)
         if (table[i].key) flat[k++] = table[i];
     qsort(flat, n, sizeof *flat, cmp_entry);
     fprintf(stderr, "TOTAL insns=%" PRIu64 " undecodable=%" PRIu64
-            " keys=%zu\n", total_insns, total_undecodable, n);
+            " keys=%zu czero_bytes=%" PRIu64 "\n", total_insns,
+            total_undecodable, n, czbytes);
     printf("%-44s %10s  %7s %7s %7s %7s %7s %7s\n", "key", "n",
            "d=1", "d=2", "d=3", "d4-7", "d8-15", "d16+");
     for (size_t i = 0; i < n; i++)
