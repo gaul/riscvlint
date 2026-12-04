@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Regenerate the per-check tables in README.md and TODO.md from a scan.
+"""Regenerate the per-check table in TODO.md from a scan.
 
-Those tables are what the checks report over the corpus, by language and
-in total, and they had been maintained by hand. That does not survive a
-corpus change: adding two objects left every figure in them describing
-29 of 31 binaries while the prose above them counted all 31.
+The table is what the checks report over the corpus, by language and
+in total, and it had been maintained by hand. That does not survive a
+corpus change: adding two objects left every figure in it describing
+29 of 31 binaries while the prose above it counted all 31.
 
 Run from the repository root with corpus/ fetched:
 
     scripts/check_table.py             # print the table
-    scripts/check_table.py --check     # exit 1 if README.md disagrees
+    scripts/check_table.py --check     # exit 1 if TODO.md disagrees
 
 `--check` wants the whole corpus; against a subset it will of course
 report a difference, which is why it is not wired into `make`.
@@ -146,7 +146,7 @@ def render(counts, saved, insns, nobj):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true",
-                    help="exit 1 if README.md's table differs")
+                    help="exit 1 if TODO.md's table differs")
     ap.add_argument("--corpus", default=os.path.join(ROOT, "corpus"),
                     help="where the cpp/, rust/ and go/ directories are")
     args = ap.parse_args()
@@ -164,10 +164,10 @@ def main():
     for check, note in notes:
         print("note: %s%s" % (check, note))
     if args.check:
-        readme = open(os.path.join(ROOT, "README.md")).read()
-        if table in readme:
+        todo = open(os.path.join(ROOT, "TODO.md")).read()
+        if table in todo:
             return 0
-        print("\nREADME.md's table differs from this scan. Paste the table "
+        print("\nTODO.md's table differs from this scan. Paste the table "
               "above over it, or run with the corpus this one was written "
               "from.", file=sys.stderr)
         return 1

@@ -13,103 +13,69 @@ and what did not get written was rejected the same way.
 
 ## Checks
 
-Fifty-five of them, and the table lists the forty-six that report
-something over the corpus. Twelve of those -- the jump pair, the
-constant chain, the no-op, the push run, the zero store, the zero
-branch, the andi pair, the max clamp, the immediate operand, the mask,
-the jump threading and the floating-point constant built through an
-integer register -- were written for the JetStream corpus of TODO.md
-and measured there first, and the release run, the cancelling pair, the
-needless copy, the scratch-register call and the shared tail were sized
-over the SpiderMonkey corpus there, the complement check came out of a
-SpiderMonkey patch, the t0 call out of a probe for what only RISC-V
-has, and the move spelling and the fixed branch out of the ISA manual's
-and RISE's optimization guide's advice; their rows here are what they
-report over this corpus, and their entries in the ledger say what that
-is. Nine report nothing
-over this corpus -- the bit count because no baseline object declares
-Zbb; the three indexed loads, the equality branch and the
-compare-exchange loop because those five require their extension to be
-positively present rather than merely un-denied, and no object declares
-Zilx, Zibi or Zacas; the unsigned divide by a power of two because
-all three toolchains already do that fold themselves; and the release
-run and the scratch-register call because each of them frees a frame
-with one adjustment and calls through the link register. Those
-entries in [checks.md](checks.md) say why. Every figure is what the check itself reports over the
-[corpus](tools.md#corpus) -- 108,165,211 instructions of three toolchains across
-31 objects -- rather than what a mining tool estimated for it. The two
-have differed by an order of magnitude every time both were measured.
+Each row links to the check's entry in [checks.md](checks.md): what
+it matches, what makes the rewrite sound, and what it found. What
+every check reports over the corpus is in
+[TODO.md](TODO.md#findings-by-check), with the candidates measured and
+rejected.
 
-The table is generated, not maintained: `scripts/check_table.py` scans
-the corpus and prints it, which is how adding two objects stopped
-silently leaving every figure describing the other 29. Each object is
-read under its **own** declared extensions, no `-m`, so a Zcb figure is
-what riscvlint would tell that object's owner rather than what
-rebuilding it would buy. `bytes` comes from each finding's own stated
-saving and `sized` says how many findings stated one -- `assumed` marks
-the row where no finding does and the arithmetic is uniform instead.
-
-| check | C++ | Rust | Go | sites | bytes | sized |
-|---|---:|---:|---:|---:|---:|---:|
-| [instruction compressible to a base C form](checks.md#instruction-compressible-to-a-base-c-form) | 33,792 | 1,235 | 2,961,593 | 2,996,620 | 5,993,240 | all |
-| [call pair foldable to jal](checks.md#call-pair-foldable-to-jal) | 120,580 | 171,665 | 56 | 292,301 | 1,169,204 | assumed |
-| [redundant stack-pointer restore](checks.md#redundant-stack-pointer-restore) | 204,543 | 11,683 | 0 | 216,226 | 864,904 | all |
-| [computation a live register already holds](checks.md#computation-a-live-register-already-holds) | 42,573 | 3,450 | 4,915 | 50,938 | 106,004 | all |
-| [call through t0 that pops the return-address stack](checks.md#call-through-t0-that-pops-the-return-address-stack) | 1 | 0 | 48,207 | 48,208 | 0 | all |
-| [instruction compressible to a Zcb form](checks.md#instruction-compressible-to-a-zcb-form) | 706 | 181 | 29,762 | 30,649 | 61,298 | all |
-| [dead register definition](checks.md#dead-register-definition) | 14,151 | 265 | 7,876 | 22,292 | 60,126 | all |
-| [load of a value the register still holds](checks.md#load-of-a-value-the-register-still-holds) | 13,957 | 519 | 5,592 | 20,068 | 50,496 | all |
-| [constant re-materialization](checks.md#constant-re-materialization) | 16,410 | 571 | 1,457 | 18,438 | 36,876 | all |
-| [slli + srli foldable to zext.w](checks.md#slli--srli-foldable-to-zextw) | 2 | 52 | 18,071 | 18,125 | 50,178 | all |
-| [slli + add foldable to shNadd](checks.md#slli--add-foldable-to-shnadd) | 73 | 165 | 13,180 | 13,418 | 23,842 | all |
-| [redundant sign or zero extension](checks.md#redundant-sign-or-zero-extension) | 8,283 | 333 | 1,593 | 10,209 | 25,074 | all |
-| [copy its only reader could do without](checks.md#copy-its-only-reader-could-do-without) | 4,307 | 1,027 | 4,399 | 9,733 | 22,428 | all |
-| [conditional branch over an unconditional jump](checks.md#conditional-branch-over-an-unconditional-jump) | 9,031 | 340 | 331 | 9,702 | 28,072 | all |
-| [load of a just-stored value](checks.md#load-of-a-just-stored-value) | 5,244 | 267 | 4,041 | 9,552 | 8,200 | all |
-| [slli + srli foldable to zext.h](checks.md#slli--srli-foldable-to-zexth) | 0 | 0 | 9,522 | 9,522 | 29,634 | all |
-| [transfer to an unconditional jump](checks.md#transfer-to-an-unconditional-jump) | 7,221 | 301 | 1,824 | 9,346 | 0 | all |
-| [base add foldable into memory offset](checks.md#base-add-foldable-into-memory-offset) | 5,768 | 429 | 2,993 | 9,190 | 26,216 | all |
-| [constant built in more instructions than li needs](checks.md#constant-built-in-more-instructions-than-li-needs) | 3,553 | 257 | 4,964 | 8,774 | 13,944 | all |
-| [redundant reload](checks.md#redundant-reload) | 3,631 | 231 | 4,408 | 8,270 | 10,878 | all |
-| [run of zero stores one wider store would do](checks.md#run-of-zero-stores-one-wider-store-would-do) | 5,942 | 143 | 1,292 | 7,377 | 37,928 | all |
-| [store of a value the slot already holds](checks.md#store-of-a-value-the-slot-already-holds) | 1,552 | 225 | 5,341 | 7,118 | 21,128 | all |
-| [comparison a branch could have made](checks.md#comparison-a-branch-could-have-made) | 6,880 | 42 | 0 | 6,922 | 17,422 | all |
-| [transfer to the instruction that follows it](checks.md#transfer-to-the-instruction-that-follows-it) | 4,299 | 831 | 20 | 5,150 | 10,354 | all |
-| [dead store to a frame slot](checks.md#dead-store-to-a-frame-slot) | 395 | 1 | 4,172 | 4,568 | 17,160 | all |
-| [branch over a move foldable to max or min](checks.md#branch-over-a-move-foldable-to-max-or-min) | 0 | 5 | 3,459 | 3,464 | 9,964 | all |
-| [slli + srai foldable to sext.b or sext.h](checks.md#slli--srai-foldable-to-sextb-or-sexth) | 0 | 0 | 2,562 | 2,562 | 6,450 | all |
-| [not + and/or/xor foldable to andn/orn/xnor](checks.md#not--andorxor-foldable-to-andnornxnor) | 2 | 1 | 2,518 | 2,521 | 9,152 | all |
-| [constant loaded for an immediate operand](checks.md#constant-loaded-for-an-immediate-operand) | 2,267 | 209 | 0 | 2,476 | 7,784 | all |
-| [jump pair foldable to j](checks.md#jump-pair-foldable-to-j) | 46 | 1,973 | 12 | 2,031 | 8,124 | all |
-| [tail every jump to one label repeats](checks.md#tail-every-jump-to-one-label-repeats) | 1,035 | 119 | 430 | 1,584 | 35,114 | all |
-| [instruction with no architectural effect](checks.md#instruction-with-no-architectural-effect) | 1,223 | 63 | 282 | 1,568 | 4,394 | all |
-| [conditional branch whose operands fix its outcome](checks.md#conditional-branch-whose-operands-fix-its-outcome) | 1,460 | 19 | 23 | 1,502 | 4,028 | all |
-| [mask loaded for a zero extension](checks.md#mask-loaded-for-a-zero-extension) | 589 | 0 | 808 | 1,397 | 4,280 | all |
-| [bit-cast routed through a frame slot](checks.md#bit-cast-routed-through-a-frame-slot) | 1,149 | 0 | 10 | 1,159 | 0 | all |
-| [zero loaded for a store](checks.md#zero-loaded-for-a-store) | 8 | 0 | 944 | 952 | 2,192 | all |
-| [move or zeroing spelled other than mv or li](checks.md#move-or-zeroing-spelled-other-than-mv-or-li) | 799 | 23 | 12 | 834 | 1,652 | all |
-| [li + mul foldable to shNadd](checks.md#li--mul-foldable-to-shnadd) | 0 | 0 | 416 | 416 | 1,046 | all |
-| [constant loaded for a branch against zero](checks.md#constant-loaded-for-a-branch-against-zero) | 79 | 0 | 202 | 281 | 1,050 | all |
-| [floating-point constant built through an integer register](checks.md#floating-point-constant-built-through-an-integer-register) | 0 | 0 | 205 | 205 | 1,672 | all |
-| [and/or/xor constant whose complement builds shorter](checks.md#andorxor-constant-whose-complement-builds-shorter) | 74 | 7 | 58 | 139 | 132 | all |
-| [floating-point constant fli would have built](checks.md#floating-point-constant-fli-would-have-built) | 0 | 0 | 120 | 120 | 480 | all |
-| [release followed by a reservation](checks.md#release-followed-by-a-reservation) | 12 | 0 | 0 | 12 | 42 | all |
-| [pushes one stack adjustment would do](checks.md#pushes-one-stack-adjustment-would-do) | 0 | 0 | 12 | 12 | 28 | all |
-| [zero loaded for an equality branch](checks.md#zero-loaded-for-an-equality-branch) | 9 | 0 | 0 | 9 | 24 | all |
-| [slli + srli foldable to andi](checks.md#slli--srli-foldable-to-andi) | 0 | 1 | 0 | 1 | 4 | all |
-| **total** | **521,646** | **196,633** | **3,147,682** | **3,865,961** | **8,782,218** | |
-
-Do not read the total row as a result. One row is 78% of it, and that
-row is Go's assembler declining to select RVC at all, which is a
-different kind of finding from the forty-five around it. The second row
-is 8% and belongs to the linker. The `assumed` in the call-pair row is
-the one byte figure that is arithmetic rather than measurement: that
-check prints no size, and every site is eight bytes in and four out
-except a handful of `jalr ra,0(ra)` that were already two.
-
-Each row links to the check's entry in [checks.md](checks.md),
-which says what it matches, what makes the rewrite sound and where
-its findings come from.
+| Pattern | Rewrite |
+| --- | --- |
+| [`auipc rd` + `jalr rd` to a target within 1 MiB](checks.md#call-pair-foldable-to-jal) | `jal rd, target` |
+| [`auipc rt` + `jr` to a target within 1 MiB, rt dead](checks.md#jump-pair-foldable-to-j) | `j target` |
+| [`auipc rt` + `jalr ra, (rt)` to a target within 1 MiB, rt dead](checks.md#call-through-a-scratch-register-foldable-to-jal) | `jal ra, target` |
+| [`jalr ra, (t0)` / `c.jalr t0` where t0 holds a loaded or computed target](checks.md#call-through-t0-that-pops-the-return-address-stack) | the same call through another register, which only pushes |
+| [`slli` by 1, 2 or 3 + `add`](checks.md#slli--add-foldable-to-shnadd) | `sh1add`/`sh2add`/`sh3add` (Zba) |
+| [`li 3`/`5`/`9` + `mul`](checks.md#li--mul-foldable-to-shnadd) | `sh1add`/`sh2add`/`sh3add rd, rx, rx` (Zba) |
+| [`lr` + `bne` + `sc` + `bnez` retry loop](checks.md#compare-exchange-loop-foldable-to-amocas) | `mv`/`li` + `amocas` (Zacas) |
+| [`li K` + `beq`/`bne`](checks.md#constant-loaded-for-one-equality-branch) | `beqi`/`bnei` (Zibi) |
+| [`li 0`/`1` + `blt`/`bge`/`bltu`/`bgeu`](checks.md#constant-loaded-for-a-branch-against-zero) | the same branch against x0, or `beqz`/`bnez` |
+| [`li 0` + `beq`/`bne`](checks.md#zero-loaded-for-an-equality-branch) | `beqz`/`bnez` |
+| [`li 2^k` + `divu`/`divuw`/`remu`/`remuw`](checks.md#unsigned-divide-or-remainder-by-a-power-of-two) | `srli`/`srliw`/`andi` |
+| [`not` + `and`/`or`/`xor`](checks.md#not--andorxor-foldable-to-andnornxnor) | `andn`/`orn`/`xnor` (Zbb) |
+| [`slli` + `srai` by 56 or 48](checks.md#slli--srai-foldable-to-sextb-or-sexth) | `sext.b`/`sext.h` (Zbb) |
+| [`slli` + `srli` by 48](checks.md#slli--srli-foldable-to-zexth) | `zext.h` (Zbb) |
+| [`slli` + `srli` by 32](checks.md#slli--srli-foldable-to-zextw) | `zext.w` (Zba) |
+| [`slli` + `srli` by 53 or more](checks.md#slli--srli-foldable-to-andi) | `andi` |
+| [`addi sp, s0, -K` where the frame `addi s0, sp, K` set up never moved](checks.md#redundant-stack-pointer-restore) | delete |
+| [`addi sp, sp, -n` + `sd`, again and again](checks.md#pushes-one-stack-adjustment-would-do) | one `addi` by the total, the stores re-offset |
+| [`ld` + `addi sp, sp, n`, again and again](checks.md#releases-one-stack-adjustment-would-do) | one `addi` by the total, the loads re-offset |
+| [`addi sp, sp, a` + `addi sp, sp, -b`](checks.md#release-followed-by-a-reservation) | one `addi sp, sp, a-b`, or nothing |
+| [`slt`/`sltu`/`xor`/`sub` + `beqz`/`bnez`](checks.md#comparison-a-branch-could-have-made) | `blt`/`bgeu`/`beq`/`bne` |
+| [`b<cond>` over a `j`](checks.md#conditional-branch-over-an-unconditional-jump) | `b<inverse cond>` to the jump's target |
+| [ordered branch over a `mv`/`li` between the registers it compared](checks.md#branch-over-a-move-foldable-to-max-or-min) | `max`/`min`/`maxu`/`minu` (Zbb) |
+| [branch or jump to the next instruction](checks.md#transfer-to-the-instruction-that-follows-it) | delete |
+| [`beq r, r`, `bgeu r, x0`, `bne r, r`, `bltu r, x0` and the like](checks.md#conditional-branch-whose-operands-fix-its-outcome) | `j`, or delete |
+| [branch or jump to a `j` or a far `auipc` + `jr`](checks.md#transfer-to-an-unconditional-jump) | the same transfer straight to the final target |
+| [the same instructions before every jump to one label](checks.md#tail-every-jump-to-one-label-repeats) | one copy before the label, the jumps retargeted |
+| [`mv x, x`, `addi x, x, 0`, a shift by 0, a write to x0 that is no hint](checks.md#instruction-with-no-architectural-effect) | delete |
+| [`or rd, rs, x0`, `xor rd, rs, rs` and the like](checks.md#move-or-zeroing-spelled-other-than-mv-or-li) | `mv rd, rs` / `li rd, 0` |
+| [a load of what an earlier load still holds](checks.md#redundant-reload) | `mv` from the first load's register |
+| [a store and a load of the same bytes](checks.md#load-of-a-just-stored-value) | `mv`, or the extension the load implies |
+| [a load into the register already holding the value](checks.md#load-of-a-value-the-register-still-holds) | delete |
+| [a frame store overwritten before any read](checks.md#dead-store-to-a-frame-slot) | delete the first store |
+| [a frame store of the value the slot holds](checks.md#store-of-a-value-the-slot-already-holds) | delete the second store |
+| [`sb`/`sh`/`sw zero` to abutting frame slots](checks.md#run-of-zero-stores-one-wider-store-would-do) | fewer, wider stores of zero |
+| [`li rt, 0` + stores of rt](checks.md#zero-loaded-for-a-store) | stores of x0 |
+| [`li rc, K` + `add`/`and`/`or`/`xor`/`sub`/`slt`/shift reading rc](checks.md#constant-loaded-for-an-immediate-operand) | `addi`/`andi`/`ori`/`xori`/`slti`/immediate shift |
+| [a low-bit mask built and only `and`ed with](checks.md#mask-loaded-for-a-zero-extension) | `zext.h`, `zext.w` or `slli` + `srli` |
+| [`lui`/`li`/`bseti` chain longer than `li` needs](checks.md#constant-built-in-more-instructions-than-li-needs) | the sequence `li` expands to |
+| [constant for `and`/`or`/`xor` whose complement is cheaper to build](checks.md#andorxor-constant-whose-complement-builds-shorter) | the complement, with `andn`/`orn`/`xnor` (Zbb) |
+| [a constant too wide for `c.li` built while another register holds it](checks.md#constant-re-materialization) | `mv` from that register |
+| [an operation another register already computed](checks.md#computation-a-live-register-already-holds) | `mv rd, rprev`, or delete |
+| [`fsw`/`fsd` + `lw`/`ld` of the slot, or the reverse](checks.md#bit-cast-routed-through-a-frame-slot) | `fmv.x.w`/`fmv.w.x`/`fmv.x.d`/`fmv.d.x` |
+| [`addi rd, rs, a` + a load or store at `b(rd)`, rd dead](checks.md#base-add-foldable-into-memory-offset) | the access at `a+b(rs)` |
+| [four-byte encoding C spells in two](checks.md#instruction-compressible-to-a-base-c-form) | the `c.` form |
+| [four-byte encoding Zcb spells in two](checks.md#instruction-compressible-to-a-zcb-form) | the Zcb `c.` form |
+| [extension of a value that already has that form](checks.md#redundant-sign-or-zero-extension) | delete, or `mv` |
+| [register write nothing reads](checks.md#dead-register-definition) | delete |
+| [`mv rd, rs` whose one reader could read rs](checks.md#copy-its-only-reader-could-do-without) | the reader reads rs, the `mv` deleted |
+| [`add` + load at 0](checks.md#address-computed-for-one-indexed-load) | `lx<w>` (Zilx) |
+| [`slli` + `add` + load at 0](checks.md#address-scaled-for-one-indexed-load) | `lxs<w>` (Zilx) |
+| [`slli 32` + `srli` + `add` + load at 0](checks.md#address-scaled-from-a-zero-extended-index) | `lxsu<w>` (Zilx) |
+| [the twelve-instruction SWAR population count](checks.md#a-bit-count-spelled-out-longhand) | `cpop` (Zbb) |
+| [`auipc` + `fld`/`flw` of a pooled constant](checks.md#floating-point-constant-fli-would-have-built) | `fli.d`/`fli.s` (Zfa) |
+| [`li` chain + `fmv.d.x`/`fmv.w.x`](checks.md#floating-point-constant-built-through-an-integer-register) | `fli.d`/`fli.s` (Zfa) |
 
 ## Building
 
@@ -135,8 +101,8 @@ time and reports subtly wrong output rather than failing.
 fixtures under `fixtures/`, `make driver-test` the driver's exit
 statuses and verbosity default, `make json-test` the `--json` document,
 `make gopclntab-test` the Go function-table parser, and `make tools`
-the mining utilities. `scripts/check_table.py` regenerates the
-per-check table above from a corpus scan, and `--check` makes it say
+the mining utilities. `scripts/check_table.py` regenerates
+TODO.md's per-check table from a corpus scan, and `--check` makes it say
 whether the committed one is stale. Every shell suite exits 2 rather than 0 when it
 cannot find a clang that targets riscv64 -- and, for the linked
 fixtures, an lld that can link it -- so a missing toolchain cannot pass

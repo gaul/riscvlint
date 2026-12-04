@@ -3,8 +3,8 @@
 Every check riscvlint implements: the shape it matches, the
 conditions its rewrite needs, and what it reports over the
 [corpus](tools.md#corpus). The [README](README.md#checks) has the
-table of populations. Candidates measured and not written are in
-[TODO.md](TODO.md).
+table of patterns, and [TODO.md](TODO.md#findings-by-check) the
+findings by check and the candidates measured and not written.
 
 ## call pair foldable to jal
 
@@ -312,7 +312,7 @@ this one is 94% C++, and the four largest contributors are three
 LLVM builds and libxul. What those comparisons are in the source the
 check cannot see; that they are concentrated in the largest C++
 objects is as far as the evidence goes. It would be fourth in the
-table in the [README](README.md#checks) if it appeared there, behind base-C compression, the call
+[table of findings](TODO.md#findings-by-check) if it appeared there, behind base-C compression, the call
 pair and the stack-pointer restore.
 
 175,998 of the sites are `c.li` + `beq`, six bytes down to four, and
@@ -1489,8 +1489,8 @@ Both widths and both directions: `fmv.x.w`, `fmv.w.x`, `fmv.x.d`,
 does with the bits -- `fmv.x.w` sign-extends the 32 it moves and so
 does `lw`, but `lwu` does not, so that pairing is not one of these.
 
-This is the one check here whose value is not bytes, and the table
-above says so: none of the four moves has a compressed spelling, so
+This is the one check here whose value is not bytes, and the
+[table of findings](TODO.md#findings-by-check) says so: none of the four moves has a compressed spelling, so
 the rewrite breaks even against a four-byte load and would cost two
 against a two-byte one. It is refused there -- 869 of the 2,380 sites
 the probe finds are a `c.lwsp` or a `c.ldsp` reading the slot back.
@@ -1728,7 +1728,7 @@ in rs2, the reverse of a normal load.
 [zilx]: https://riscv.atlassian.net/wiki/spaces/USXX/pages/2057142278/RISC-V+Indexed+Integer+Load+Zilx+Ratification+Plan
 
 Population: **157,829** sites across the corpus under `-m zilx`,
-which would place it fourth in the [README](README.md#checks)'s table if it appeared there:
+which would place it fourth in the [table of findings](TODO.md#findings-by-check) if it appeared there:
 52,435 in libxul, 38,183 in `debian-libllvm22`, 18,860 in Ubuntu's
 libLLVM 22, and 19,741 across the twelve Go objects. **Nearly half
 saves no space**: in libxul 24,602 of the 52,435 are a compressed
@@ -1750,7 +1750,7 @@ findings on the Go objects alone, suggesting an instruction nobody
 can execute. They fire when an object declares `_zilx` or when
 `-m zilx` asks the what-if, and otherwise not at all -- which is why
 every figure in these three entries is an `-m zilx` figure and none
-of the three appears in the table.
+of the three appears in the [table of findings](TODO.md#findings-by-check).
 
 Loads only, and integer loads only: Zilx has no indexed store and no
 indexed floating-point load, so a store or an `fld` through a computed
