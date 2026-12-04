@@ -1514,7 +1514,7 @@ bool check_long_li(riscvlint_state *state, const cs_insn *insn,
 // `nop` itself stays unreported: alignment padding exists for its
 // width, as the compression check's entry in TODO.md records. The forms
 // here have no such alibi, though a JIT may be using a write to x0 as a
-// marker it reads back, which the finding cannot know and the README
+// marker it reads back, which the finding cannot know and checks.md
 // says. `auipc x0,imm` is Zicfilp's `lpad`, so that one form is
 // reported only where the declared architecture positively lacks the
 // extension, and never where the architecture is unknown.

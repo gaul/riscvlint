@@ -102,6 +102,11 @@ def objects(corpus):
     return out
 
 
+def anchor(heading):
+    """GitHub's anchor for a heading: the check's entry in checks.md."""
+    return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+
+
 def render(counts, saved, insns, nobj):
     rows = []
     for check, per in counts.items():
@@ -120,8 +125,8 @@ def render(counts, saved, insns, nobj):
     tot = defaultdict(int)
     tbytes = tsized = 0
     for total, check, per, by, sized, note in rows:
-        out.append("| %s | %s | %s | %s | %s | %s | %s |" % (
-            check,
+        out.append("| [%s](checks.md#%s) | %s | %s | %s | %s | %s | %s |" % (
+            check, anchor(check),
             *("{:,}".format(per.get(l, 0)) for l in LANGS),
             "{:,}".format(total), "{:,}".format(by),
             "assumed" if note else

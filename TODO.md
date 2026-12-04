@@ -1,6 +1,6 @@
 # The measurements behind the checks
 
-The corpus is the one described in README.md: 73,139,165 instructions of
+The corpus is the one described in tools.md: 73,139,165 instructions of
 riscv64 code (C++, Rust and Go), 0 of them undecodable. `firefox-esr`
 (libxul.so) and `rust-coreutils` (uutils) joined it after most of this
 was first written, more than doubling it and overturning three results
@@ -1536,7 +1536,7 @@ A corpus of a different kind: not what compilers wrote into packages
 but what a JIT wrote into memory. V8 main (5dba721424b, 2026-10-30,
 built without pointer compression, which is riscv64's default) ran
 JetStream 3 on a SpacemiT K3 with its code printers on, and the tools
-under "Mining tools" in README.md turned the listing into 34 ELFs of
+under "Mining tools" in tools.md turned the listing into 34 ELFs of
 66,216 code objects: 34,688 Sparkplug (BL), 24,698 Maglev (ML), 3,813
 TurboFan (TF), 3,016 regexp (RE) and a few hundred wrappers the dump
 does not name (UN). By instructions that is BL 11.77M, ML 19.65M, TF
@@ -2055,7 +2055,7 @@ not tracked (about 75K, every one a dispatch handle that a later
 
 `-r` counts what register numbering costs under C: the four-byte
 instructions a compressed form would hold but for a register outside
-x8-x15 (README.md, "Register census"). It is not a check because the
+x8-x15 (modes.md, "Register census"). It is not a check because the
 register is rarely the compiler's to change. Over ripgrep 44,041 of the
 51,181 blocking registers are s2-s11, values live across a call with
 only s0 and s1 as nameable alternatives, and 5,029 are the temporaries
@@ -2069,7 +2069,7 @@ offset's reach, where an sp-based frame would have compressed them.
 
 `-u` counts the pairs a fusing core issues as one operation, per core,
 from LLVM's `RISCVMacroFusion.td` and the processors that enable each
-pair (README.md, "Macro-op fusion"). It is not a check because a fused
+pair (modes.md, "Macro-op fusion"). It is not a check because a fused
 pair is not a defect. Its near misses are as close as it comes: split
 pairs a scheduler could have made adjacent, pairs one destination
 register away from fusing, and commuted pairs one operand swap away.
@@ -4463,7 +4463,7 @@ RISC-V shape. `-a imm` reports a materialized constant whose consumer
 has an immediate form the value misses -- `lui a5,1; add a0,a1,a5`,
 4096 being one past `addi`'s reach -- and `-a const` its twin, the
 constant the consumer's form would have held, with no liveness proof.
-Both are tallied by value in the summary. README.md's "Audits" section
+Both are tallied by value in the summary. modes.md's "Audits" section
 has the consumer classes, the operand rules and the tables.
 
 ### Why it was written before it was measured
@@ -4978,7 +4978,7 @@ of a register with itself, or `bltu r,x0`, never is. The first becomes
 | V8 JetStream dump | | 0 | 0 |
 
 The compilers are the corpus's attribution, from codegen rather than
-from a producer string (README.md, "The libllvm22 pair"). Ubuntu's
+from a producer string (tools.md, "The libllvm22 pair"). Ubuntu's
 libLLVM shows where they come from:
 
 ```

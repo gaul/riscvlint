@@ -8,7 +8,7 @@ interleaves eight independent chains, so it shows up as more pairs per
 cycle. Every fusible spelling has a control with the same dependency
 shape that breaks the fusion predicate -- usually by giving the second
 instruction its own destination -- and the difference between the two
-is the measurement. These are the figures behind the table in README.md
+is the measurement. These are the figures behind the table in modes.md
 ("What the X100 does on the bench").
 
     python3 tools/fusion_bench.py [--cc gcc] [--perf PATH] [--cpu 6]

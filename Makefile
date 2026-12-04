@@ -38,7 +38,7 @@ riscvlint: riscvlint.o main.o
 	$(CC) $(CFLAGS) riscvlint.o main.o $(CAPSTONE_LIBS) -o riscvlint
 
 # -lpthread for the exhaustive decoder sweep, which divides the
-# encoding space across workers; see RISCVLINT_SWEEP in README.md.
+# encoding space across workers; see RISCVLINT_SWEEP in design.md.
 test: riscvlint.o riscvlint_test.o
 	$(CC) $(CFLAGS) riscvlint.o riscvlint_test.o $(CAPSTONE_LIBS) -lpthread \
 		-o riscvlint_test
@@ -73,7 +73,7 @@ json-test: riscvlint
 gopclntab-test: riscvlint
 	./scripts/gopclntab_test.sh
 
-# Corpus-mining research utilities (see "Mining tools" in README.md);
+# Corpus-mining research utilities (see tools.md);
 # not part of the default build or test targets.
 tools: tools/pairscan tools/defuse tools/candscan tools/tblgen_probe \
 	tools/rwfuzz

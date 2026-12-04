@@ -1,0 +1,601 @@
+# Census and audit modes
+
+The reports riscvlint makes besides the lint scan: four that
+replace or join it, and two audits that report constants rather
+than rewrites. The [README](README.md#modes) lists them.
+
+## ISA census (`-i`, `--isa`)
+
+`riscvlint -i` replaces the lint scan with a census: every instruction
+in the binary's executable sections, attributed to the extensions it
+needs. AArch64 versions its architecture, so armlint reads a ladder off
+Armv8.x; RISC-V names its extensions instead, and the rung here is the
+RVA profile that made each one mandatory -- Zba/Zbb/Zbs and Zfhmin at
+RVA22U64, V and Zicond and Zcb and Zfa and Zawrs at RVA23U64. The
+question is the same one: what was this binary compiled for. `-m` pins
+what the *checks* may assume and so has nothing to say here; passing
+both says so rather than quietly ignoring the flag.
+
+```console
+$ ./riscvlint -i corpus/cpp/firefox-esr--libxul.so
+ISA census of corpus/cpp/firefox-esr--libxul.so: 35581433 instructions, 0 undecodable halfwords skipped
+  RV64I baseline: 15279008
+  RVA20U64: C (18752804), F (1062316), M (220322), D (176508), A (140873)
+  RVA22U64: none
+  RVA23U64: none
+  outside the RVA profiles: none
+  hint space: Zihintpause (646)
+  vendor: none
+  minimum profile implied: RVA20U64
+  declared: rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_ziccamoa1p0_..._zca1p0_zcd1p0
+  used but not declared: Zihintpause
+```
+
+The rungs are transcribed from `llvm/lib/Target/RISCV/RISCVProfiles.td`
+rather than from memory, because the membership is not what anyone
+guesses: Zifencei is mandated by RVA20S64 and by no RVA U-mode profile
+at all, Zicbop is in RVA22U64, and Zbc, Zacas and Zfh are in none of
+them.
+
+Three lines never raise the level. Zihintpause's `pause`, Zihintntl's
+`ntl.*` and Zicbop's `prefetch.*` are hints -- their encodings are a
+FENCE, an `add x0,x0,x5` and an `ori x0,...` that a core without the
+extension executes as written and ignores -- so they get a line of
+their own, exactly as armlint's hint-space PAC and BTI do. libxul's 646
+are a backoff spin loop in mozglue, and they are why that binary is
+reported as RVA20U64 despite using an RVA22 extension: it runs on
+rv64gc hardware. Everything no RVA profile mandates gets the other
+line, since a single `-march=` token bolts any of it onto an older
+target; vendor extensions get a third, being outside the standard
+encoding space entirely.
+
+The attribution is capstone's own, read from the feature groups its
+RISC-V module generates out of LLVM's instruction predicates, and
+matched by group *name* -- the numbers are generated content with no
+assigned values past the first, so they move whenever capstone
+regenerates against a newer LLVM. This is the second thing riscvlint
+trusts capstone for, and it is sound where the operand model is not: a
+predicate says which extension defines an encoding, which is exactly
+what a census asks. The exceptions are the CSR instructions, `fence.i`
+and the two uncompressed hints, which carry no feature group at all and
+are picked out of the encoding instead -- otherwise `csrr a0,cycle`
+would be reported as base RV64I, which is what it is not.
+
+An instruction can need two extensions at once: `c.zext.w` needs Zcb
+for the encoding and Zba for the instruction, `c.fld` needs C and D.
+Each is counted under both, so the per-extension counts sum past the
+instruction total by exactly the instructions that do. The baseline
+line does not overlap them -- it counts what needed nothing beyond
+RV64I.
+
+Since RISC-V objects say what they were built for, the census also
+reports `Tag_RISCV_arch` and names anything used that the string does
+not declare. Only the `Z*` and `X*` extensions are cross-checked: the
+single-letter ones live in the base token, which a producer may spell
+`rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0` or `rv64gc` as it likes, and
+reading the second as declaring nothing would report six extensions
+undeclared on every object built that way.
+
+Read the census as presence, not requirement: an extension reached only
+through a runtime dispatch counts the same as one on every path. An
+undecodable halfword may be data in text or an extension this capstone
+cannot decode, so the skipped count bounds what the census could have
+missed -- and treat a small exotic tally in a binary with many skipped
+halfwords with suspicion. With `-v` the census prints up to four sample
+addresses per extension, which is what checking one in a disassembler
+takes.
+
+Three results from the corpus. Firefox is a plain rv64gc build
+throughout -- no Zba, no Zbb, no Zbs anywhere in 35.5 million
+instructions -- which is why the extension-gated checks find so much in
+it. Debian's libLLVM, libQt6Core and all six Rust binaries are the
+opposite, every one of them RVA23U64 with Zba, Zbb, Zbs, V, Zcb and
+Zicond woven through, and all eight declare a matching arch string.
+
+The twelve Go binaries declare nothing at all, and every one of them
+still reports RVA23U64 -- off a tally of a couple of hundred
+instructions, which is where the difference between presence and
+requirement stops being abstract. Go 1.26's own toolchain binaries
+carry the same 208 vector instructions each, a compare loop the runtime
+reaches only through a byte-sized HasV flag: they run on rv64gc
+hardware and never execute it, exactly as glibc's outline-atomics LSE
+does on AArch64. `gh` and `restic` carry a different twelve, an inlined
+48-byte copy in the cgo glue beside a `getpwnam_r` call, compiled by
+Debian's GCC for a V-capable target with no guard at all -- that one
+faults. The census counts both the same way, because from the
+encodings they are the same thing; the sample addresses are what tells
+them apart.
+
+## Register census (`-r`, `--registers`)
+
+`riscvlint -r` replaces the lint scan with a census of registers: which
+architectural registers the code names, in what role and in which
+encoding width, and how many bytes the choice of register number cost.
+It is x86lint's `-r` with the axis RISC-V has. x86-64 numbers a register
+with three bits and takes the fourth from a REX prefix, so r8-r15 cost a
+byte per use; the compressed CL, CS, CA and CB formats name a register
+with three bits and nothing else, so an operand outside x8-x15 costs the
+whole two-byte form and the instruction is spelled in four. It sweeps
+the same bytes as `-i` and combines with it.
+
+```console
+$ ./riscvlint -r corpus/rust/ripgrep--rg
+register census of corpus/rust/ripgrep--rg: 819303 instructions, 0 undecodable halfwords skipped
+  general-purpose registers: references by role and by encoding width;
+  * marks x8-x15, the eight a three-bit compressed field can name
+    reg       insns  share   operand      base    2-byte    4-byte   blocked
+    zero      17979   2.2%     18154         0         6     18148      1847
+    ra       107676  13.1%    107698        14     15851     91861        64
+    sp       114174  13.9%     49198     81489    114852     15835       200
+    ...
+    s0       120636  14.7%     58857     61779     22550     98086         0  *
+    s1        74267   9.1%     62623     17067     45920     33770         0  *
+    a0       215330  26.3%    221978     26889     99164    149703         0  *
+    ...
+    a6         8371   1.0%      8346       526      2126      6746      1075
+    a7         6830   0.8%      6914       338      1534      5718       906
+    s2        38916   4.7%     31959      7866     20488     19337      8237
+    s3        34095   4.2%     27871      6991     16302     18560      7494
+    ...
+  vector registers: 19129 references in 17580 instructions
+  implicit ra: 931 links write it and 6644 returns read it without showing it
+  encoding cost of register numbering: 89734 bytes
+    base C forms kept at four bytes by a register outside x8-x15 alone: 44867 sites
+      c.ld 23491 (base 19549, data 7018), c.sd 11584 (base 8498, data 5585),
+      c.beqz 2783, c.sw 1275 (base 753, data 785), c.or 1215, c.and 1077,
+      c.bnez 921, c.lw 848 (base 602, data 418), c.sub 775, c.xor 647,
+      c.addi4spn 178, c.subw 40, c.srli 16, c.addw 10, c.andi 7
+    the blocking register: s2-s11 44041, t0-t6 and a6-a7 5029, zero/ra/sp/gp/tp 2111, f-registers outside f8-f15 0
+    Zcb forms, counted apart because the target may lack them: 3892 sites, 7784 bytes
+      c.lbu 2281 (base 1720, data 870), c.sb 1265 (base 573, data 849),
+      c.mul 165, c.sh 123 (base 96, data 60), c.lhu 24 (base 5, data 19),
+      c.sext.h 12, c.lh 8, c.zext.b 7, c.zext.w 7
+    accesses through s0: 61779, 61740 at a negative offset -- frame-pointer locals, below the reach of the unsigned compressed offset
+```
+
+References are counted per operand, so `add a0,a0,a1` names a0 twice,
+and `insns` counts each instruction once; `operand` is a register the
+disassembly shows and `base` the address register of a load or store.
+The disassembler expands compressed instructions, so `c.add a0,a1`
+counts as `add a0,a0,a1`, and the `2-byte` and `4-byte` columns say
+which spelling each reference sat in. The table is read from capstone's
+operand model -- the question is what the rendering names, and the
+rendering is capstone's -- and the one thing that model leaves out, the
+ra a `jal`, a `jalr rs` or a `ret` uses without showing it, is counted
+on its own line by raw decode rather than folded into ra's row.
+Floating-point rows print only when used, and vector registers as a
+total, since no compressed form names one.
+
+The cost section is the reason the census exists. Every four-byte
+instruction is put to the same predicates the compressibility checks
+use, asked a second question with the same code: would a compressed
+form hold it if the registers it names were in x8-x15. Every other
+condition is still tested -- an `ld` at offset 256 or a `sub` that is
+not in place is not counted -- so what remains is the sites a register
+alone kept at four bytes, two bytes each. Each is attributed to the
+registers that blocked it in the `blocked` column and grouped by what
+they are:
+
+* **s2-s11** hold values that live across a call, and only two
+  callee-saved registers, s0 and s1, are nameable -- one of them taken
+  by the frame pointer where there is one -- so this share has no
+  alternative within the ABI. It is 44,041 of ripgrep's 51,181 blocking
+  registers.
+* **t0-t6, a6 and a7** are caller-saved like a0-a5 and could have been
+  a0-a5 whenever those were free. This is the share an allocator could
+  move, and the one LLVM's compressible-register allocation hints exist
+  to shrink.
+* **zero, ra, sp, gp and tp** are fixed: `sd zero,0(a0)` has no two-byte
+  spelling because no three-bit field names x0.
+
+Zcb's forms are counted on their own line, since the base figure has to
+hold on an rv64gc target where they do not exist; on an RVA23 target,
+add the two. The s0 line is the frame pointer's cost in this axis:
+ripgrep addresses 61,779 locals through s0 and 61,740 of them sit below
+it, where the unsigned compressed offset cannot reach, while the
+sp-based forms take any register and reach 504 bytes. That is the
+compression side of the frame-pointer cost the redundant stack-pointer
+restore check reports.
+
+The total is what register numbering cost, not what a better allocation
+would save: most registers outside x8-x15 are in use because the eight
+were occupied. It is 3.5% of ripgrep's code bytes and 5.6% of
+libmozsqlite3's, against the 2.2-2.9% x86lint measures for REX bytes.
+Offsets are the other axis -- past 248 a load costs the same two bytes,
+and a probe over ripgrep's disassembly counts 33,409 `ld` kept wide by
+their offset against the 23,491 kept wide by a register -- and that one
+is the audit TODO.md sketches rather than this census's. Relocated
+sites are counted as the bytes stand, which the compressibility checks
+exclude, so the two can disagree by that much. With `-v` the census
+prints up to four sample addresses per form.
+
+## Macro-op fusion (`-u`, `--fusion`)
+
+`riscvlint -u` replaces the lint scan with a fusion report: the
+adjacent instruction pairs a fusing core would issue as one operation,
+and the pairs that would fuse after one small rewrite. Fusion is a
+property of a core rather than of the ISA, so the report has one block
+per core. The cores and pairs come from LLVM, not from memory or from
+the papers: `llvm/lib/Target/RISCV/RISCVMacroFusion.td` defines each
+pair as a predicate on two instructions, and `RISCVProcessors.td` says
+which processors enable which. Three families enable any:
+
+| core | pairs |
+|---|---|
+| `spacemit-x100` | and/or/xor + and/or/xor, + andi/ori/xori, andi/ori/xori + and/or/xor; `mul`+`add`; `add`+load/store; `slli`+`srli`/`srai` (LLVM b10d6a501e0, from SpacemiT) |
+| `sifive-p450` to `p870` | a branch over one `c.mv`; `lui`+`addi`; `auipc`+`addi` |
+| `xiangshan-nanhu`, `-kunminghu` | `slli 32`+`srli 32`, `slli 32`+`srli <32`, `slli 48`+`srli 48` |
+
+GCC's `riscv-fusion.cc` has a similar list but enables less of it. Its
+`spacemit-x100` tuning fuses nothing. LLVM also defines some pairs that
+no in-tree processor enables: Ventana's add+load family, and
+Qualcomm's RV32 Xqci pairs. Those are left out, because a count that no
+core realizes is not a fact about the binary.
+
+The register rule is where an eyeballed pair goes wrong. Every pair
+except add+load/store is a `SimpleFusion`: the second instruction reads
+the first one's destination as its first operand and writes it back,
+so the fused operation writes one register. `slli t0,a0,32` +
+`srli a1,t0,32` computes the same thing as the fusible spelling and
+does not fuse. add+load/store asks the opposite of its add, a
+destination that is neither source, and asks the access for offset 0
+from that destination. Pairs are taken greedily in address order, as a
+decoder takes them: an instruction already fused with the one before it
+cannot also fuse with the one after it.
+
+Three kinds of near miss are counted next to the fused pairs. Each one
+is a single rewrite away from fusing:
+
+* **split**: the pair meets its predicate, but up to seven instructions
+  sit between its halves. None of them is a branch target or a
+  transfer, and either the first half can move down or the second half
+  can move up past all of them without changing what any of them reads
+  or writes. A scheduler that knew about the pair would have made it
+  adjacent.
+* **rename**: the pair is adjacent and dependent and fails only the
+  same-destination rule, and the liveness walk proves the first
+  destination dead after the second instruction.
+* **swap**: the second instruction commutes and reads the first one's
+  result as its second operand.
+
+```console
+$ ./riscvlint -u out/rv/d8
+Fusion report of out/rv/d8: 8477352 instructions
+  spacemit-x100: 13557 pairs fuse, 0.2% fewer macro-ops; near misses 8047 split, 1570 rename, 111 swap
+    pair                      fused      split     rename       swap
+    logic + logic              2964       4575        168         67
+    logic + logic imm           556         78         49          -
+    logic imm + logic           278        325         16         44
+    mul + add                   578        440         41          0
+    add + load/store           4383       1691          -          -
+    slli + srli/srai           4798        938       1296          -
+  sifive-p450/p470/p550/p670/p870: 51101 pairs fuse, 0.6% fewer macro-ops; ...
+```
+
+### What the X100 does on the bench
+
+LLVM's tables say what the vendor told the compiler, not what the
+silicon does. The X100 is the core in the SpacemiT K3, and a K3
+(marchid 0x8000000058000002, mimpid 0x33d8a600, the IDs LLVM's
+`spacemit-x100` entry carries) ran each pair two ways. In a latency
+test, a repeated pair forms a dependency chain. In a throughput test,
+eight chains are interleaved. Each pair was timed against a control
+with the same dependency shape that breaks the fusion predicate,
+usually by giving the second instruction its own destination. Figures
+are cycles per pair from `perf stat`, minimum of three, and
+`tools/fusion_bench.py` reproduces them on any riscv64 host:
+
+| pair | fusible | control | |
+|---|---:|---:|---|
+| `and`+`or` latency | 1.01 | 2.03 | fuses; the same for every logic pair, compressed or not |
+| `and`+`or` throughput | 0.52 | 0.69 | 3.9 instructions per cycle against 3.0 |
+| `and a0,a0,a1` + `or a0,a2,a0` (commuted) | 1.52 | 2.03 | partial |
+| `and a0,a1,a0` + `or a0,a2,a0` (commuted) | 2.03 | 2.03 | no gain |
+| `mul`+`add` latency | 3.01 | 4.01 | fuses, `mulw`+`addw` too; `mul`+`addw` does not |
+| `mul a0,a0,a1` + `add a0,a2,a0` | 4.01 | 4.01 | the commuted add does not fuse |
+| `add t0,a1,a0` + `ld a0,0(t0)` | 3.01 | 4.01 | the add costs nothing |
+| `add t0,a0,a1` + `ld a0,0(t0)` | 7.01 | 4.01 | fused and three cycles *slower* |
+| `slli`+`srli` latency, any amounts | 2.03 | 2.03 | no measurable effect |
+| `slli`+`srli` throughput, also mixed with loads or `nop`s | 0.69 | 0.69 | no measurable effect |
+| `add`+`sd 0` throughput | 1.02 | 1.02 | no measurable effect |
+
+So the report departs from LLVM in one place. LLVM marks the logic
+pairs commutable and counts their commuted spelling as fused. On the
+X100 that spelling is reported as a swap, because swapping the operands
+is free and runs faster. The add+load row matters for pointer-chasing
+code. The fused pair reaches the loaded value three cycles sooner than
+unfused code through the add's second operand, and three cycles later
+through its first. A static report cannot tell which operand arrives
+late, so it counts the pair as fused and says so here. The shift pairs
+and stores are counted because LLVM says they fuse. Nothing above could
+tell what fusing them buys, if anything: perhaps physical registers or
+ROB entries, which these tests do not exhaust.
+
+### Results
+
+Static counts, with "fewer macro-ops" the fused pairs as a share of
+the instructions:
+
+| binary | instructions | x100 fused | x100 near misses | sifive-p fused | xiangshan fused |
+|---|---:|---:|---:|---:|---:|
+| V8 JetStream JIT dump (34 parts) | 37,896,111 | 105,122 (0.28%) | 6,627 | 867,832 (2.29%) | 2,517 |
+| `d8`, clang 21, RVA23 | 8,477,352 | 13,557 (0.16%) | 9,728 | 51,101 (0.60%) | 52 |
+| `libLLVM.so.21.1`, Bianbu | 17,193,468 | 33,445 (0.19%) | 21,743 | 91,625 (0.53%) | 4 |
+| `python3.14`, GCC 15, RVA23 | 984,085 | 1,271 (0.13%) | 1,396 | 8,953 (0.91%) | 0 |
+| `libc.so.6`, GCC 15, RVA23 | 318,238 | 648 (0.20%) | 570 | 6,200 (1.95%) | 0 |
+
+The X100's pairs are rare in all of them. Under 0.3% of the
+instructions would go away, and the two pairs that measurably help,
+logic+logic and mul+add, are under 0.1% everywhere. In the V8 dump,
+79,847 of the 105,122 are add+load, and 75,166 of those are irregexp's
+current-character load, `add s3,s6,s4; lbu s5,0(s3)`. The position,
+which changes every iteration, is the add's second operand, which is
+the fast case in the table above. 4,926 more are add+store, and 19,735
+are `slli 61`+`srli 61`, a `DecodeField` of the OSR urgency bits.
+4,557 of the dump's 5,786 split logic pairs are V8's overflow check
+`sub t5,s1,t3; xor t2,s1,t5; xor t3,s1,t3; and t2,t2,t3`. Swapping the
+two `xor`s would make the pair fuse. SiFive's pairs are
+the common ones, because V8 loads every constant as `lui`+`addi(w)`,
+which is 836,602 adjacent pairs. XiangShan's three are the shift
+spellings of `zext.w` and `zext.h`, and an RVA23 build spells those
+with Zba and Zbb instead.
+
+## Constant chains (`-c`, `--constants`)
+
+`riscvlint -c` adds a second report to the scan: every constant the
+code materializes, tallied by value and ranked by the instructions it
+costs. armlint's `-c` with the axis RISC-V forces -- there a chain is
+`movz`/`movn` plus `movk`s and its length is the value's width in
+halfwords, here it is whatever `RISCVMatInt` chose, so "how much does
+this constant cost" has an answer per value rather than per width.
+
+A chain is an instruction that builds a value out of x0 and an
+immediate -- `li`, `lui`, `c.li`, `c.lui` -- followed by however many
+`addi`/`addiw`/`slli` steps read only its own result. That is what
+`RISCVMatInt` emits and what GNU as emits for `li`. A branch into the
+middle ends it, since the instructions after the target are then
+reached without the ones before.
+
+**The steps need not be adjacent.** One chain is tracked per register
+and it ends when its value is *consumed* -- the first instruction to
+read the register closes it, so a later `addi` on the same register
+begins a new chain rather than extending a finished one. A step may
+also write a register other than the one it reads, because the
+allocator puts the finished constant elsewhere whenever the partial
+value is still live.
+
+That costs something and buys more. The cost: instructions shared
+between a value and a value derived from it are counted under each. The
+purchase, measured against an oracle that needs no chain recognizer at
+all -- `lui rd,imm20` is one word per `rd`, so the encoding can simply
+be counted -- is that the census now agrees with it to within 1.3% on
+the four SWAR popcount masks, across libxul and both `libllvm22`
+builds. An adjacency rule put libxul's `0x0f0f0f0f` at 27 against a
+true 3,972, because of sequences like this one at 0x3267b2a:
+
+```
+lui  a1,0x55555      four luis together, so an adjacency rule closes
+lui  a2,0x33333      each after one instruction at 0x55555000 and
+lui  a3,0xf0f1       friends, and bins all four as untallied
+lui  a4,0x1010       one-instruction values
+srai s0,s6,0x3f      unrelated work in the middle
+addi s1,a1,1365      a1's chain completes into *s1*, not a1
+addi a2,a2,819       this one completes in place
+```
+
+Composition through a register-register `add` or `or` is followed too,
+which is how `RISCVMatInt` joins the halves of a 64-bit value. There is
+no ambiguity about what that does -- the sum or union of two known
+constants is a constant whatever else is true -- so both sources are
+closed without being counted and their instructions are charged to the
+value they were built for, taking the larger rather than the sum where
+the two halves grew from the same root. That is what makes a 64-bit
+constant visible as itself: libxul's 2,867 `0x5555555555555555` chains
+used to report as `0x5555555500000000`, the shifted half.
+
+Still not followed: anything else that combines two known values --
+`sub`, `xor`, `and`, a shift by a register. Those barely appear in
+`RISCVMatInt`'s output, and each one added is another chance to absorb
+an instruction that was *using* a constant rather than building one.
+
+```console
+$ ./riscvlint -c -q corpus/cpp/firefox-esr--libxul.so
+Constant chains in corpus/cpp/firefox-esr--libxul.so: 2697870 materializations, 3171535 instructions
+  one instruction: 2318741
+  two or more: 379129 chains, 852794 instructions, 29031 distinct values
+    of which addresses: 13611 chains, 27236 instructions
+    of which constants: 365518 chains, 825558 instructions
+  costliest values:
+       56386 insns  0x8000000000000000 (-9223372036854775808) 27952 chains
+       37256 insns  0xfff9800000000000 (-1829587348619264) 18628 chains
+       27476 insns  0xfffe000000000000 (-562949953421312) 13738 chains
+       24970 insns  0x2000100000000 (562954248388608) 12485 chains
+       23946 insns  0x8000000000000001 (-9223372036854775807) 7973 chains
+       20796 insns  0x101010101010101 (72340172838076673) 5199 chains
+       ...
+  rebuilt inside one function: not counted, nothing named the functions
+```Read off that one run: the sign bit 18,757 times, then four values of
+the form `0xfff?800000000000`, which are SpiderMonkey's NaN-boxed JSVal
+tags -- 30,000 materializations of a handful of type tags -- and
+further down `0xffffffff80004005`, which is `NS_ERROR_FAILURE`, 2,569
+times. libLLVM's list is led by `0xaaaaaaab` 1,346 times and
+`0xcccccccd` 425: the divide-by-3 and divide-by-5 magic numbers, one
+chain per inlined division.
+
+Three things the report does that a by-value tally alone would not.
+
+**Single-instruction values are counted and not tallied.** `li a0,0`
+has no cheaper spelling, and libxul materializes something in one
+instruction 2,318,741 times, so ranking those by cost would make the
+report a list of "build zero". The totals keep them; the ranked list
+starts at two.
+
+**Addresses are told from literals.** In a linked object `lui`+`addi`
+of a symbol's `%hi`/`%lo` is indistinguishable from arithmetic on a
+literal, and conflating them buries the constants: libxul reports
+13,611 address chains against 365,518 constant ones, where the naive
+test -- any allocated section -- put a large part of the second column
+in the first. Two
+conditions, both principled. The value must land in a section holding
+*program* data -- `SHT_PROGBITS` or `SHT_NOBITS`, not the linker's own
+tables, which in a shared object are everything at the low addresses a
+small literal collides with (libLLVM's first `PROGBITS` section is at
+0xe5ef80 and the nine below it are notes, symbol and version tables,
+hashes, strings and relocations, which is why `0xffff` and `0xc00` used
+to read as addresses). And the chain must be exactly two instructions,
+since `lui` sets bits 31:12 and the `addi` the low twelve: the
+`%hi`/`%lo` idiom is two and anything longer is arithmetic. What
+remains is irreducible -- libLLVM builds `0x7ffffff` 696 times, which
+is 2^27-1 and a mask, and it falls inside a loaded section anyway.
+Nothing in the bytes tells the two apart once the linker has consumed
+the relocation that did.
+
+**Rebuilds are reported per function.** A value its own function
+already built is the difference between a constant that is expensive
+and one that is expensive repeatedly: `golang-1.26-go--compile` rebuilds
+`0x15c5` 458 times out of 730 builds. This needs function boundaries,
+so it reads them from the same place the annotation does -- and says
+`not counted, nothing named the functions` rather than `none` on an
+object that has no symbols, which is every C++ and Rust binary here.
+Note what a rebuild is not: it is not necessarily a miss. Telling those
+apart needs dominance and liveness, which this does not have.
+
+`-v` adds up to four sample addresses per value, which is what checking
+one in a disassembler takes. `--json` describes the lint scan alone, so
+the combination is refused.
+
+## Audits (`-a`, `--enable`)
+
+`-a <audit>` is a different kind of flag from `-m`. `-m` asserts what
+the target can run, so that a rewrite may use it; `-a` opts into a
+report about the code that proposes no rewrite. Every audit finding is
+a review item rather than a missed fold -- nothing at the site can be
+respelled -- and the review item is a constant, so the summary tallies
+the audits by value, most frequent first, and those tables are the
+report. The two audits are armlint's `-a imm` and `-a const`, the two
+of its three that have a RISC-V shape; its PAC audit has none.
+
+Audit findings count toward the total and the exit status like any
+other, so a test suite that gates on a clean run should not pass `-a`.
+`-a` may be repeated, and is accepted under `--json`, where each audit
+finding carries its tuple as fields.
+
+### Immediate-misfit audit (`-a imm`)
+
+The complement of the constant folds. The [immediate-operand check](checks.md#constant-loaded-for-an-immediate-operand)
+reports `li rc,K` whose consumer could have taken K as an
+immediate; the audit reports the constant whose consumer has an
+immediate form the value *misses*: `lui a5,1; add a0,a1,a5`, where 4096
+is one past `addi`'s reach. Four consumer classes, each against its own
+field:
+
+* `add`, `addw`, `sub`, `subw`, `slt`, `sltu` against the 12-bit
+  immediate of `addi`, `addiw`, `slti`, `sltiu`, a subtrahend as `addi`
+  of its negation (-2047..2048);
+* `and`, `or`, `xor` against `andi`, `ori`, `xori`, where a mask of the
+  low n bits counts as fitting -- `zext.h`, `zext.w` or the shift pair
+  takes it, and the mask check reports those sites;
+* `beq`, `bne` against Zibi's `beqi`/`bnei` imm5 (1..31 and -1), only
+  under `-m zibi`: without the extension the branch has no immediate
+  form to miss, RV64I having no compare-immediate-and-branch at all;
+* a load or store through a base computed from the constant -- `lui` +
+  `add` or `lui` + `sub` and then the access, or `addi` and then the
+  access -- against the access's own 12-bit offset, tallied as the byte
+  offset the access would carry: `lui t,1; sub t,s0,t; sd a5,2040(t)`
+  is the frame slot at -2056, one step past the field.
+
+The constant is `li`, `lui`, or the chain the constant-chain check
+follows, and the consumer follows it directly. The operand rules are
+the folds' own: the constant in an immediate-capable slot (`sub`, `slt`
+and `sltu` take it second only), the other operand neither `x0` nor the
+constant's register. The shifts are left out, since a shift amount is
+read modulo the width and never misses; zero and all-ones under a
+logical operation are identities and are skipped.
+
+Nothing at the site can be rewritten -- `lui`+`addiw` is already the
+cheapest spelling of 4095 -- so the finding is informational and the
+review item is the constant itself. A value the code's author chose (an
+object-size limit, a sentinel, a field's offset) that lands one step
+past the field costs an instruction and a register at every use, and
+choosing it one step differently turns every site into the immediate
+form. No liveness proof is made: a constant hoisted into a live
+register amortizes its materialization, but each use still pays for the
+register operand the immediate form would not need.
+
+The summary adds two tables below the by-type one: the constants within
+one step of an immediate form -- a magnitude up to 4096 for a 12-bit
+field or offset, up to 63 for Zibi's imm5 -- which is the renumbering
+worklist, and then everything beyond reach, whose whole magnitude is
+the point: tags, hashes, `INT64_MIN` as an enum niche. A real corpus is
+dominated by the second kind, which is why they are kept apart. Each
+row is a count of sites, the consumer class, a width letter (`x` or `w`
+for an operation; the access size `b`, `h`, `w` or `d` for a load or
+store), the constant, and what would have encoded:
+
+```console
+$ ./riscvlint -a imm -m zibi ./app
+...
+Immediate misfits by value (-a imm), within one step of an immediate form:
+     ...  add/sub imm12  x  4096         addi/slti immediates cover -2048..2047; sub -2047..2048
+     ...  branch imm5    x  32           beqi/bnei immediates cover 1..31 and -1
+     ...  ld/st offset   d  2056         immediate offsets cover -2048..2047
+
+Immediate misfits by value (-a imm), beyond one step (informational):
+     ...  logic imm12    x  65536        0x10000; andi/ori/xori cover -2048..2047; low-bit masks zext
+```
+
+Where AArch64's `-a imm` has bitmask hints and a shifted `add`
+immediate to aim at, RISC-V's field is one signed range, so the hint is
+the range and the only encodable neighbour of a misfit is the field's
+edge. Two things are larger here instead. The branch class is a
+question about the extension rather than the code: TODO.md's entry 30
+counted 238,018 equality shapes with a constant outside Zibi's imm5
+beside 461,300 inside it, and this table says *which* values those are.
+And the load/store class is harsher: base RISC-V has no register-offset
+addressing, so a field past the 12-bit reach costs `lui`, `add` and the
+access, three instructions for one, at every width.
+
+To find the sites of one value, `-v` prints each finding as
+`... (imm audit) at offset: 0x...: -> 4096; addi/slti ...`, so a grep
+for the constant lists them with their functions.
+
+### Constant audit (`-a const`)
+
+The misfit audit's twin, for the constants that fit: the same four
+consumers under the same operand rules, where the consumer's immediate
+form would have held the value -- `li a5,5; add a0,a1,a5` where
+`addi a0,a1,5` was available. The folds report this shape as a
+two-for-one once the liveness walk proves the constant's register dead,
+since their rewrite deletes the materialization; the audit reports
+every site with no proof, since the immediate form is a valid rewrite
+with the materialization kept, and renders it: `-> addi a0, a1, 5`;
+`-> addi a0, a1, -5` for a subtraction; `-> zext.h a0, a1` for a mask;
+`-> beqi a4, 17, 0x100a` under `-m zibi`; `-> ld a1, 24(a0)` for an
+access through a computed base. A site the fold proves is reported
+under both names.
+
+Why no proof: in compiler output the deletion proof fails for reasons
+unrelated to the site -- the walk stops at a call, or the allocator
+keeps the register for a second use -- and a JIT whose register
+allocator materializes every constant input produces the shape at
+every compare, with a deoptimization exit the walk cannot see past.
+That is TODO.md's entry 44 exactly: riscv64's Maglev takes a constant
+right input in a register where arm64's takes an immediate, the miner
+counted 20,743 of the shape and the fold proves 1,738. The fold's count
+is what a peephole could delete; the audit's is the population an
+instruction-selection change reaches, which riscvlint could until now
+only cite from a miner.
+
+The summary's third table tallies the audit by value, with the form
+that takes each constant as its hint.
+
+Over the corpus the two audits report 657,596 misfits and 685,744
+constants with a form; TODO.md's entry 53 has the tables. The constant
+audit's branch class, 461,307 sites under `-m zibi`, is entry 30's
+in-range shape count to within seven sites, measured by the tool itself
+this time, and the fold reports 177,581 of it. The misfit audit's answer
+to the Zibi question is that imm5 covers 59% of the corpus's equality
+comparisons against a constant, one more bit would reach 69%, and a
+12-bit immediate 87%; the leading out-of-range constants are LLVM's
+`DenseMap` empty key, rustc's enum niche and SpiderMonkey's shifted
+JS::Value tags, none of which a renumbering reaches.

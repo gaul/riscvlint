@@ -9550,7 +9550,7 @@ void riscvlint_cchain_print(const riscvlint_cchain *c, const char *path,
     } else if (!c->anchored) {
         // Not "none found": nothing said where a function begins, so
         // the question was never asked. A stripped C++ or Rust binary
-        // is this case; see "Attribution" in README.md.
+        // is this case; see "Attribution" in design.md.
         printf("  rebuilt inside one function: not counted, nothing named "
                "the functions\n");
     } else {

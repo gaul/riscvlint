@@ -9,7 +9,7 @@ DIR holds the code.elf.N parts written by v8dump2elf.py. Each part is
 disassembled with objdump and scanned by the detectors listed in
 DETECTORS plus an abstracted-trigram census; counts are per tier (the
 BL_/ML_/TF_/RE_/UN_ prefix of the symbol). Everything is an estimate from
-straight-line context, the way README.md says mining tools are, so treat
+straight-line context, the way tools.md says mining tools are, so treat
 the numbers as upper bounds that a check will come in under. The
 JetStream section of TODO.md is this tool's output read against the
 checks.
