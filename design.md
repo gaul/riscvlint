@@ -117,7 +117,8 @@ file, `debug_file` names it. These carry what the human report's
 Zcb finding against an object that declares no Zcb is the answer to
 "what would rebuilding buy me", not a defect.
 
-An audit finding (`-a`) carries four more: `audit` (`imm` or `const`),
+A constant audit's finding (`-a imm`, `-a const`) carries four more:
+`audit` (`imm` or `const`),
 `class` (the consumer class as the by-value tables name it), `width`
 (the table's letter) and `value`, the constant as the consumer read it,
 a number like `vaddr`. The by-value tables can be rebuilt from them, or

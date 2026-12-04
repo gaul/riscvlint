@@ -334,7 +334,8 @@ bool riscvlint_parse_ext_name(const char *name, unsigned *exts);
 // nothing at the site can be respelled, and the finding names what to
 // look at instead -- a constant, an offset. armlint's `-a` class, with
 // the two of its audits that have a RISC-V shape; its PAC audit has
-// none, there being no pointer authentication here.
+// none, there being no pointer authentication here. The third audit,
+// `lrsc`, is RISC-V's own, and its review item is a loop.
 //
 // Audit findings count toward the total and the exit status like any
 // other, so a test suite that gates on a clean run should not pass -a;
@@ -342,9 +343,10 @@ bool riscvlint_parse_ext_name(const char *name, unsigned *exts);
 typedef enum {
     RISCVLINT_AUDIT_IMM   = 1u << 0,    // -a imm: check_imm_misfit_audit
     RISCVLINT_AUDIT_CONST = 1u << 1,    // -a const: check_const_audit
+    RISCVLINT_AUDIT_LRSC  = 1u << 2,    // -a lrsc: check_lrsc_audit
 } riscvlint_audit;
 
-// One -a argument: `imm` or `const`. False for anything else.
+// One -a argument: `imm`, `const` or `lrsc`. False for anything else.
 bool riscvlint_parse_audit_name(const char *name, unsigned *audits);
 
 void riscvlint_state_set_audits(riscvlint_state *state, unsigned audits);
@@ -1797,6 +1799,29 @@ bool check_imm_misfit_audit(riscvlint_state *state, const cs_insn *insn,
 // audit)", one title per consumer class.
 bool check_const_audit(riscvlint_state *state, const cs_insn *insn,
                        riscvlint_finding *finding);
+
+// LR/SC audit (opt-in, RISCVLINT_AUDIT_LRSC / -a lrsc): an LR/SC retry
+// loop outside the constrained form, the only one the A extension
+// guarantees will eventually succeed ("Eventual Success of
+// Store-Conditional Instructions"). A constrained loop is at most 16
+// instructions placed sequentially, runs only base I and its compressed
+// forms -- no load, store, fence or system instruction, and no backward
+// branch but the retry -- and its sc matches the lr in width and
+// address. An unconstrained loop "might never succeed" on a conforming
+// core, so the finding is a livelock a JIT or hand-written atomic can
+// ship without any core at hand showing it.
+//
+// Fires at the lr, and covers the loop: from the retry's target, which
+// may be setup ahead of the lr, to the retry. Three shapes are left
+// alone. An lr with no sc laid out after it -- Go's atomic load is
+// `lr.w.aq a0,(a0); ret` -- and a pair nothing retries are not loops.
+// A conditional branch between the pair that goes back past the loop's
+// start is the compare-fail exit to an outer loop, LLVM's usual
+// compare-exchange; no sc runs when it is taken, so nothing starves.
+// Reported as "... (lrsc audit)", titled by the first rule broken, with
+// every one in the detail.
+bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
+                      riscvlint_finding *finding);
 
 // A transfer whose target is an unconditional jump: a conditional
 // branch, `j` or `jal` whose target is a `j`, a `c.j` or V8's far jump

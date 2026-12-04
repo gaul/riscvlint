@@ -6944,6 +6944,130 @@ static void test_imm_audits(csh handle)
                      BOTH, NULL));
 }
 
+// ---- the LR/SC audit ----
+
+static void test_lrsc_audit(csh handle)
+{
+    const unsigned LRSC = RISCVLINT_AUDIT_LRSC;
+    riscvlint_finding f;
+    unsigned a = 0;
+    // riscvlint_word_at reads four bytes, so each buffer ends past its loop.
+    CHECK(riscvlint_parse_audit_name("lrsc", &a) && a == LRSC);
+
+    // Encodings from llvm-mc -triple=riscv64 -mattr=+a,+m,+c,+zba.
+#define LR_W   0x2f, 0x26, 0x05, 0x10      /* lr.w a2,(a0) */
+#define SC_W   0xaf, 0x26, 0xe5, 0x18      /* sc.w a3,a4,(a0) */
+#define RETRY2 0xf5, 0xfa                  /* c.bnez a3,-12 */
+#define RET    0x82, 0x80
+
+    // The compare-exchange every compiler emits: constrained, and
+    // silent with or without the flag.
+    static const uint8_t cas[] = {
+        LR_W, 0x63, 0x15, 0xb6, 0x00,      // bne a2,a1,+10
+        SC_W, RETRY2, RET,
+    };
+    CHECK(!run_audit(handle, check_lrsc_audit, cas, sizeof cas, 0, LRSC, &f));
+
+    // A load between the pair.
+    static const uint8_t load[] = {
+        0x2f, 0x36, 0x05, 0x10,            // lr.d a2,(a0)
+        0x9c, 0x61,                        // c.ld a5,0(a1)
+        0xaf, 0x36, 0xe5, 0x18,            // sc.d a3,a4,(a0)
+        0xfd, 0xfa,                        // c.bnez a3,-10
+        RET,
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, load, sizeof load, 0, LRSC, &f));
+    CHECK(strcmp(f.title, "LR/SC loop with a load or store (lrsc audit)") == 0);
+    CHECK(f.address == 0x1000 && f.insn_count == 4);
+    CHECK(strcmp(f.replacement, "load or store at 0x1004") == 0);
+    CHECK(!run_audit(handle, check_lrsc_audit, load, sizeof load, 0, 0, &f));
+    CHECK(!run_audit(handle, check_lrsc_audit, load, sizeof load, 0,
+                     RISCVLINT_AUDIT_IMM, &f));
+
+    // M and Zba are not base I; a fence is, and is excluded by name.
+    static const uint8_t mul[] = {
+        LR_W, 0x33, 0x07, 0xc6, 0x02,      // mul a4,a2,a2
+        SC_W, RETRY2, RET,
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, mul, sizeof mul, 0, LRSC, &f));
+    CHECK(strcmp(f.title, "LR/SC loop with an instruction outside base I "
+                          "(lrsc audit)") == 0);
+    static const uint8_t shadd[] = {
+        LR_W, 0x33, 0x27, 0xc6, 0x20,      // sh1add a4,a2,a2
+        SC_W, RETRY2, RET,
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, shadd, sizeof shadd, 0, LRSC,
+                    &f));
+    static const uint8_t fence[] = {
+        LR_W, 0x0f, 0x00, 0xf0, 0x0f,      // fence
+        SC_W, RETRY2, RET,
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, fence, sizeof fence, 0, LRSC,
+                    &f));
+    CHECK(strcmp(f.title, "LR/SC loop with a fence or system instruction "
+                          "(lrsc audit)") == 0);
+
+    // An sc of the other width, reported with whatever else is wrong.
+    static const uint8_t width[] = {
+        LR_W, 0xaf, 0x36, 0xe5, 0x18,      // sc.d a3,a4,(a0)
+        0xe3, 0x9c, 0x06, 0xfe,            // bnez a3,-8
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, width, sizeof width, 0, LRSC,
+                    &f));
+    CHECK(strcmp(f.title, "sc of another width or address than its lr "
+                          "(lrsc audit)") == 0);
+
+    // Sixteen instructions is the limit and eighteen is V8's sub-word
+    // compare-exchange.
+    static uint8_t run[80];
+    static const uint8_t lr[] = {LR_W}, sc[] = {SC_W};
+    static const uint8_t addi[] = {0x13, 0x07, 0x16, 0x00};  // addi a4,a2,1
+    static const uint8_t back60[] = {0xe3, 0x92, 0x06, 0xfc};
+    static const uint8_t back68[] = {0xe3, 0x9e, 0x06, 0xfa};
+    memcpy(run, lr, 4);
+    for (int i = 0; i < 13; i++) memcpy(run + 4 + 4 * i, addi, 4);
+    memcpy(run + 56, sc, 4);
+    memcpy(run + 60, back60, 4);
+    CHECK(!run_audit(handle, check_lrsc_audit, run, 64, 0, LRSC, &f));
+    for (int i = 0; i < 15; i++) memcpy(run + 4 + 4 * i, addi, 4);
+    memcpy(run + 64, sc, 4);
+    memcpy(run + 68, back68, 4);
+    CHECK(run_audit(handle, check_lrsc_audit, run, 72, 0, LRSC, &f));
+    CHECK(strcmp(f.title, "LR/SC loop longer than 16 instructions "
+                          "(lrsc audit)") == 0);
+    CHECK(f.insn_count == 18);
+    CHECK(strcmp(f.replacement, "18 instructions, 16 at most") == 0);
+
+    // Not loops: Go's atomic load, and a pair nothing retries.
+    static const uint8_t bare[] = {0x2f, 0x25, 0x05, 0x10, RET};
+    CHECK(!run_audit(handle, check_lrsc_audit, bare, sizeof bare, 0, LRSC,
+                     &f));
+    static const uint8_t once[] = {LR_W, SC_W, RET};
+    CHECK(!run_audit(handle, check_lrsc_audit, once, sizeof once, 0, LRSC,
+                     &f));
+
+    // A branch back to the lr before the sc spins inside the loop; one
+    // back past the loop's start is the compare-fail exit.
+    static const uint8_t spin[] = {
+        LR_W, 0x75, 0xfe,                  // c.bnez a2,-4
+        SC_W, 0xfd, 0xfa,                  // c.bnez a3,-10
+        RET,
+    };
+    CHECK(run_audit(handle, check_lrsc_audit, spin, sizeof spin, 0, LRSC, &f));
+    CHECK(strcmp(f.title, "LR/SC loop with a backward branch before the sc "
+                          "(lrsc audit)") == 0);
+    static const uint8_t leave[] = {
+        LR_W, 0xe3, 0x1c, 0xb6, 0xfe,      // bne a2,a1,-8
+        SC_W, RETRY2, RET,
+    };
+    CHECK(!run_audit(handle, check_lrsc_audit, leave, sizeof leave, 0, LRSC,
+                     &f));
+#undef LR_W
+#undef SC_W
+#undef RETRY2
+#undef RET
+}
+
 // check_release_run: values popped one at a time, the push run read
 // backwards.
 static void test_release_run(csh handle)
@@ -7682,6 +7806,7 @@ int main(void)
     test_decode_not();
     test_not_logic_fold(handle);
     test_imm_audits(handle);
+    test_lrsc_audit(handle);
     test_release_run(handle);
     test_release_reserve(handle);
     test_copy_for_reader(handle);

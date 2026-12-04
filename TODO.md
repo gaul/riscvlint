@@ -1586,7 +1586,7 @@ later store after the load behind its condition, and `czero` does not.
 C never promised that ordering; a kernel's control dependencies rely on
 it.
 
-### LR/SC loops outside the constrained form, and the stack below sp -- 4 and 2
+### LR/SC loops outside the constrained form, and the stack below sp -- 4 and 2  [the first implemented as `-a lrsc`]
 
 Two correctness audits rather than rewrites, sized before either was
 written. The spec guarantees an LR/SC loop eventually succeeds only if
@@ -1634,9 +1634,11 @@ returns 0xffff past the end, which is index -66 of an array at
 `152(sp)`, and GCC kept that arm of the bounds check with the address
 folded. `i < length()` is the loop's own condition, so it never runs.
 
-Neither became an audit: an LR/SC audit would report V8's four and the
-exit branch, and a stack audit needs Go and V8 excluded to say
-anything. The JIT corpora were not scanned.
+The stack probe did not become an audit: it needs Go and V8 excluded
+to say anything. The LR/SC one did, as `-a lrsc`, once V8's four turned
+out to be a loop worth fixing there: it leaves the exit branch alone and
+reports those four, and a spin lock in the corpus's libxul that
+branches back to its own `lr`. The JIT corpora were not scanned.
 
 ### The guides' other recommendations -- six shapes, none worth a check
 
@@ -2549,7 +2551,8 @@ hand, so the 9,988 above stays the miner's figure.
 
 # Remaining candidates
 
-None. Fifty-five checks and the two audits of entry 53 are implemented,
+None. Fifty-five checks, the two audits of entry 53 and the LR/SC audit
+are implemented,
 36 to 47 being the twelve from the JetStream corpus above, 48 to 52
 the five from the SpiderMonkey corpus, 54 a SpiderMonkey patch's, 55 a
 probe for what only RISC-V has, and 56 and 57 the ISA manual's and

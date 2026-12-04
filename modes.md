@@ -1,7 +1,7 @@
 # Census and audit modes
 
 The reports riscvlint makes besides the lint scan: four that
-replace or join it, and two audits that report constants rather
+replace or join it, and three audits that report review items rather
 than rewrites. The [README](README.md#modes) lists them.
 
 ## ISA census (`-i`, `--isa`)
@@ -470,10 +470,12 @@ the combination is refused.
 the target can run, so that a rewrite may use it; `-a` opts into a
 report about the code that proposes no rewrite. Every audit finding is
 a review item rather than a missed fold -- nothing at the site can be
-respelled -- and the review item is a constant, so the summary tallies
-the audits by value, most frequent first, and those tables are the
-report. The two audits are armlint's `-a imm` and `-a const`, the two
-of its three that have a RISC-V shape; its PAC audit has none.
+respelled. For two of the three the review item is a constant, so the
+summary tallies them by value, most frequent first, and those tables
+are the report. Those two are armlint's `-a imm` and `-a const`, the
+two of its three that have a RISC-V shape; its PAC audit has none. The
+third, `-a lrsc`, is RISC-V's own and is about correctness rather than
+cost.
 
 Audit findings count toward the total and the exit status like any
 other, so a test suite that gates on a clean run should not pass `-a`.
@@ -589,7 +591,7 @@ only cite from a miner.
 The summary's third table tallies the audit by value, with the form
 that takes each constant as its hint.
 
-Over the corpus the two audits report 657,596 misfits and 685,744
+Over the corpus the two constant audits report 657,596 misfits and 685,744
 constants with a form; TODO.md's entry 53 has the tables. The constant
 audit's branch class, 461,307 sites under `-m zibi`, is entry 30's
 in-range shape count to within seven sites, measured by the tool itself
@@ -599,3 +601,48 @@ comparisons against a constant, one more bit would reach 69%, and a
 12-bit immediate 87%; the leading out-of-range constants are LLVM's
 `DenseMap` empty key, rustc's enum niche and SpiderMonkey's shifted
 JS::Value tags, none of which a renumbering reaches.
+
+### LR/SC audit (`-a lrsc`)
+
+The A extension guarantees that an LR/SC retry loop eventually succeeds
+only if it is a *constrained* loop ("Eventual Success of
+Store-Conditional Instructions"); any other "might never succeed" on a
+conforming core. The audit reports the loops that are not constrained:
+
+* longer than 16 instructions, counted from the retry's target -- which
+  may be setup ahead of the `lr` -- to the retry;
+* a load, a store or an AMO anywhere in the loop;
+* an instruction outside base I and its compressed forms: M, B, F, V,
+  Zicond and the rest. The spec excludes them so that a core which
+  traps and emulates one does not lose the reservation every time
+  round;
+* a fence or a system instruction;
+* a backward branch between the `lr` and the `sc` that stays inside the
+  loop, such as a spin back to the `lr` while a lock is held;
+* an `sc` of another width or through another register than its `lr`.
+
+One finding per loop, at the loop's first instruction, titled by the
+first rule it breaks with every one in the detail:
+
+```console
+$ ./riscvlint -v -a lrsc libnode.so
+LR/SC loop longer than 16 instructions (lrsc audit) at offset: 0x885738: -> 18 instructions, 16 at most (18 instructions)
+  lr.w t1, (a6)
+  sra a5, t1, a7
+  ...
+```
+
+Three shapes are left alone. An `lr` with no `sc` laid out after it is
+not a loop: Go's atomic load is `lr.w.aq a0,(a0); ret`. Neither is a
+pair nothing retries. And a conditional branch between the pair that
+goes back *past* the loop's start is the compare-fail exit to an outer
+loop, which is how LLVM lays out most compare-exchanges; no `sc` runs
+when it is taken, so nothing can starve.
+
+The rule is about a guarantee, not about any one core, and many cores
+are more lenient than it. That is what makes the audit worth running on
+a JIT: nothing at hand shows the fault. Over Ubuntu 26.10's libnode it
+reports four loops, V8's 8-bit compare-exchange at 18 instructions with
+the insertion mask rebuilt on every iteration; over the 31-object
+corpus it reports one, a spin lock in libxul that branches back to its
+own `lr`. TODO.md's entry on the two correctness probes has the sizing.

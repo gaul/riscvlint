@@ -98,6 +98,7 @@ expect 1 -m rva23 "$WORK/dirty.o"
 expect 1 --assume rva23 "$WORK/dirty.o"
 expect 1 --assume=rva23 "$WORK/dirty.o"
 expect 1 --enable=imm "$WORK/dirty.o"
+expect 0 -a lrsc "$WORK/clean.o"
 # Options are read wherever they stand, so a file may come first.
 expect 1 "$WORK/dirty.o" -v
 # The error paths: a value on a switch, a valued option without one, an

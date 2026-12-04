@@ -1919,6 +1919,10 @@ bool riscvlint_parse_audit_name(const char *name, unsigned *audits)
         *audits = RISCVLINT_AUDIT_CONST;
         return true;
     }
+    if (strcmp(name, "lrsc") == 0) {
+        *audits = RISCVLINT_AUDIT_LRSC;
+        return true;
+    }
     return false;
 }
 
@@ -8891,6 +8895,191 @@ bool check_const_audit(riscvlint_state *state, const cs_insn *insn,
     return true;
 }
 
+// ---- the LR/SC audit (-a lrsc) ----
+
+enum { LRSC_OK, LRSC_MEM, LRSC_NONBASE, LRSC_SYS };
+
+// What the constrained-loop rule holds against one instruction that is
+// neither a branch nor a jump: only base I may run in the loop, less
+// loads, stores, fences and system instructions.
+static int lrsc_class(uint32_t w, unsigned size)
+{
+    rv_mem_kind k;
+    unsigned a, b;
+    int64_t off;
+    if (rv_decode_mem(w, size, &k, &a, &b, &off)) return LRSC_MEM;
+    unsigned f3 = (w >> 12) & 0x7u, f7 = (w >> 25) & 0x7fu;
+    if (size == 4) {
+        switch (RV_OPCODE(w)) {
+        case 0x37u: case 0x17u: case 0x63u: return LRSC_OK;
+        case 0x13u:                 // Zbb and Zbs live in the shifts
+            if (f3 == 1u) return (w >> 26) == 0 ? LRSC_OK : LRSC_NONBASE;
+            if (f3 == 5u)
+                return ((w >> 26) & ~0x10u) == 0 ? LRSC_OK : LRSC_NONBASE;
+            return LRSC_OK;
+        case 0x1bu:
+            if (f3 == 0u) return LRSC_OK;
+            if (f3 == 1u) return f7 == 0 ? LRSC_OK : LRSC_NONBASE;
+            if (f3 == 5u) return (f7 & ~0x20u) == 0 ? LRSC_OK : LRSC_NONBASE;
+            return LRSC_NONBASE;
+        case 0x33u:
+            if (f7 == 0) return LRSC_OK;
+            return f7 == 0x20u && (f3 == 0u || f3 == 5u) ? LRSC_OK
+                                                          : LRSC_NONBASE;
+        case 0x3bu:
+            if (f7 == 0 && (f3 == 0u || f3 == 1u || f3 == 5u)) return LRSC_OK;
+            return f7 == 0x20u && (f3 == 0u || f3 == 5u) ? LRSC_OK
+                                                          : LRSC_NONBASE;
+        case 0x0fu: case 0x73u: return LRSC_SYS;
+        case 0x03u: case 0x07u: case 0x23u: case 0x27u: case 0x2fu:
+            return LRSC_MEM;
+        default: return LRSC_NONBASE;
+        }
+    }
+    unsigned c3 = (w >> 13) & 0x7u;
+    switch (w & 0x3u) {
+    case 0u:
+        if (c3 == 0u) return (w & 0x1fe0u) ? LRSC_OK : LRSC_NONBASE;
+        return LRSC_MEM;
+    case 1u:
+        if (c3 != 4u || ((w >> 10) & 0x7u) != 7u) return LRSC_OK;
+        switch ((w >> 5) & 0x3u) {
+        case 0u: case 1u: return LRSC_OK;               // c.subw, c.addw
+        case 2u: return LRSC_NONBASE;                   // c.mul
+        default:                                        // c.zext.b, c.not
+            return ((w >> 2) & 0x7u) == 0u || ((w >> 2) & 0x7u) == 5u
+                       ? LRSC_OK : LRSC_NONBASE;
+        }
+    default:
+        if (c3 == 0u) return LRSC_OK;
+        if (c3 != 4u) return LRSC_MEM;
+        // c.ebreak; c.jr and c.jalr end the walk before this is asked.
+        return (w & 0x1ffcu) == 0x1000u ? LRSC_SYS : LRSC_OK;
+    }
+}
+
+#define LRSC_LIMIT   16     // instructions in a constrained loop
+#define LRSC_TO_SC   32     // instructions walked from the lr for its sc
+#define LRSC_TO_BACK 8      // and from the sc for the retry
+#define LRSC_SETUP   256    // bytes a retry may reach back past the lr
+
+bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
+                      riscvlint_finding *finding)
+{
+    if (!(riscvlint_state_audits(state) & RISCVLINT_AUDIT_LRSC)) return false;
+    const uint64_t lr = insn->address;
+    uint32_t w;
+    if (!riscvlint_word_at(state, lr, &w)) return false;
+    unsigned rt, ra, width, aq, rl;
+    if (!rv_decode_lr(w, insn->size, &rt, &ra, &width, &aq, &rl)) return false;
+
+    // First violation of each kind, and the backward branches between
+    // the lr and the sc, which count only if they stay inside the loop.
+    uint64_t bad[4] = {0}, back[4];
+    unsigned nback = 0, n = 1;
+    uint64_t at = lr + 4, sc = 0;
+    bool mismatch = false;
+    for (unsigned i = 0; i < LRSC_TO_SC && !sc; i++) {
+        if (!riscvlint_word_at(state, at, &w)) return false;
+        unsigned len = rv_insn_len(w), r1, r2, rs, sa, sw, f3;
+        int64_t off;
+        if (rv_decode_lr(w, len, &r1, &r2, &sw, &f3, &rs)) return false;
+        if (rv_decode_sc(w, len, &rs, &sa, &r1, &sw, &f3, &r2)) {
+            mismatch = sa != ra || sw != width;
+            sc = at;
+        } else if (rv_ends_region(w, len)) {
+            return false;       // not laid out as a loop: nothing to count
+        } else if (rv_decode_cond_branch(w, len, &r1, &r2, &f3, &off)) {
+            if (off <= 0 && nback < 4) back[nback++] = at + (uint64_t)off;
+        } else {
+            int c = lrsc_class(w, len);
+            if (c != LRSC_OK && !bad[c]) bad[c] = at;
+        }
+        n++;
+        at += len;
+    }
+    if (!sc) return false;
+
+    // The retry: a branch or jump from after the sc to the lr or to
+    // setup ahead of it. A sequence nothing retries is not a loop.
+    uint64_t start = 0;
+    for (unsigned i = 0; i < LRSC_TO_BACK; i++) {
+        if (!riscvlint_word_at(state, at, &w)) return false;
+        unsigned len = rv_insn_len(w), r1, r2, f3;
+        int64_t off;
+        bool branch = rv_decode_cond_branch(w, len, &r1, &r2, &f3, &off);
+        bool jump = !branch && rv_decode_jump(w, len, &r1, &off) && r1 == 0;
+        n++;
+        if ((branch || jump) && at + (uint64_t)off <= lr) {
+            start = at + (uint64_t)off;
+            break;
+        }
+        if (!branch && rv_ends_region(w, len)) return false;
+        if (rv_decode_lr(w, len, &r1, &r2, &f3, &f3, &f3)) return false;
+        if (!branch) {
+            int c = lrsc_class(w, len);
+            if (c != LRSC_OK && !bad[c]) bad[c] = at;
+        }
+        at += len;
+        if (i + 1 == LRSC_TO_BACK) return false;
+    }
+    if (lr - start > LRSC_SETUP) return false;
+    // What the retry re-runs ahead of the lr is in the loop too.
+    for (uint64_t a = start; a != lr;) {
+        if (a > lr || !riscvlint_word_at(state, a, &w)) return false;
+        unsigned len = rv_insn_len(w), r1, r2, f3;
+        int64_t off;
+        if (rv_ends_region(w, len)) return false;
+        if (!rv_decode_cond_branch(w, len, &r1, &r2, &f3, &off)) {
+            int c = lrsc_class(w, len);
+            if (c != LRSC_OK && !bad[c]) bad[c] = a;
+        }
+        n++;
+        a += len;
+    }
+    uint64_t inner = 0;
+    for (unsigned i = 0; i < nback; i++)
+        if (back[i] >= start) inner = back[i];
+
+    char *out = finding->replacement;
+    size_t cap = sizeof finding->replacement, used = 0;
+    const char *title = NULL;
+#define LRSC_SAY(t, ...)                                                     \
+    do {                                                                     \
+        if (!title) title = (t);                                             \
+        if (used < cap)                                                      \
+            used += (size_t)snprintf(out + used, cap - used, "%s",           \
+                                     used ? "; " : "");                      \
+        if (used < cap)                                                      \
+            used += (size_t)snprintf(out + used, cap - used, __VA_ARGS__);   \
+    } while (0)
+    if (n > LRSC_LIMIT)
+        LRSC_SAY("LR/SC loop longer than 16 instructions (lrsc audit)",
+                 "%u instructions, 16 at most", n);
+    if (bad[LRSC_MEM])
+        LRSC_SAY("LR/SC loop with a load or store (lrsc audit)",
+                 "load or store at 0x%" PRIx64, bad[LRSC_MEM]);
+    if (bad[LRSC_NONBASE])
+        LRSC_SAY("LR/SC loop with an instruction outside base I (lrsc audit)",
+                 "0x%" PRIx64 " is not base I", bad[LRSC_NONBASE]);
+    if (bad[LRSC_SYS])
+        LRSC_SAY("LR/SC loop with a fence or system instruction (lrsc audit)",
+                 "fence or system instruction at 0x%" PRIx64, bad[LRSC_SYS]);
+    if (inner)
+        LRSC_SAY("LR/SC loop with a backward branch before the sc (lrsc "
+                 "audit)", "branch back to 0x%" PRIx64 " before the sc",
+                 inner);
+    if (mismatch)
+        LRSC_SAY("sc of another width or address than its lr (lrsc audit)",
+                 "sc at 0x%" PRIx64 " does not match the lr", sc);
+#undef LRSC_SAY
+    if (!title) return false;
+    finding->title = title;
+    finding->address = start;
+    finding->insn_count = n;
+    return true;
+}
+
 // ---- running every check ----
 
 static const riscvlint_check_fn riscvlint_checks[] = {
@@ -8951,6 +9140,7 @@ static const riscvlint_check_fn riscvlint_checks[] = {
     check_fixed_branch,
     check_imm_misfit_audit,
     check_const_audit,
+    check_lrsc_audit,
 };
 
 size_t riscvlint_scan(riscvlint_state *state, csh handle,

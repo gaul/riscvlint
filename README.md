@@ -3,7 +3,8 @@
 A RISC-V analogue of [armlint](https://github.com/gaul/armlint): a static
 checker for missed peephole opportunities in riscv64 binaries.
 
-Fifty-five checks and two audits (`-a imm`, `-a const`) are implemented,
+Fifty-five checks and three audits (`-a imm`, `-a const`, `-a lrsc`) are
+implemented,
 and the ledger's candidate list is empty.
 [TODO.md](TODO.md) is that ledger:
 every candidate that was measured, the population it came back with,
@@ -151,7 +152,7 @@ files.
 | `--json` | the findings as a JSON document on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `zba`, `zbb`, `zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas` or `c`; `rva20`, `rva22` and `rva23` name a profile |
 | `--debug-dir DIR` | where separate debug files live, for a binary whose arch attributes are there (default `/usr/lib/debug`; empty for none) |
-| `-a AUDIT`, `--enable AUDIT` | also run the `imm` or `const` audit |
+| `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const` or `lrsc` audit |
 | `-h`, `--help` | print this table |
 
 [modes.md](modes.md) names each mode by its letter, which is how the
@@ -193,7 +194,7 @@ reported as such rather than silently assumed permissive.
 
 ## Modes
 
-Besides the lint scan riscvlint makes four reports and two audits,
+Besides the lint scan riscvlint makes four reports and three audits,
 each described in [modes.md](modes.md):
 
 | option | reports |
@@ -204,6 +205,7 @@ each described in [modes.md](modes.md):
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | every constant the code materializes, by value and by the instructions it costs |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm) | constants whose consumer has an immediate form the value misses |
 | [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
+| [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
 
 ## Output
 
