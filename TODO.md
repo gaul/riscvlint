@@ -1638,7 +1638,13 @@ The stack probe did not become an audit: it needs Go and V8 excluded
 to say anything. The LR/SC one did, as `-a lrsc`, once V8's four turned
 out to be a loop worth fixing there: it leaves the exit branch alone and
 reports those four, and a spin lock in the corpus's libxul that
-branches back to its own `lr`. The JIT corpora were not scanned.
+branches back to its own `lr`.
+
+Over JetStream 3's JIT code it reports nothing, and there is next to
+nothing for it to read: V8 at c4b5aac99ee emits six `lr` in 33,928,246
+instructions, all five-instruction constrained loops, and SpiderMonkey
+at 84642cd6b003 none in 59,912,946, Wasm included. V8's long loops are
+in its builtins, which the dump does not print.
 
 ### The guides' other recommendations -- six shapes, none worth a check
 
