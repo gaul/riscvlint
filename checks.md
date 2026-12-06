@@ -295,14 +295,13 @@ object declares it, so every figure here is a `-m zacas` figure.
 `beq`/`bne rx,rc,L`, which Zibi's `beqi`/`bnei rx,K,L` does in one
 instruction. RV64I has no compare-immediate-and-branch, so every
 comparison against a constant must materialize it into a register
-first; this is the shape that forces, and the reason the extension is
-proposed.
+first; this is the shape that forces, and the reason for the
+extension.
 
-`imm5_zibi` is 1 through 31, or **-1**. Zero is absent deliberately --
+The comparand is 1 through 31, or **-1**. Zero is absent deliberately --
 `beq rs,x0` already compares against it, so the encoding spends what
-would have been zero on -1 instead. Equality only: Zibi's condition
-predicate is `isIntEqualitySetCC`, so it has `beqi` and `bnei` and no
-ordered form.
+would have been zero on -1 instead. Equality only: Zibi has `beqi` and
+`bnei` and no ordered form.
 
 Population: **177,581** sites under `-m zibi` -- 166,378 C++, 5,766
 Rust, 5,437 Go -- worth 358,328 bytes. 47,115 are in libxul, 39,641 in
@@ -330,9 +329,10 @@ branching into the comparison. That is 61% of the raw shape gone, and
 the same proof `check_cond_to_branch` makes for the same reason.
 
 Gated on positive presence, as the three indexed loads are and for a
-sharper version of the same reason: Zibi is in no profile and LLVM
-carries it as an *experimental* extension at version 0.1, where Zilx at
-least has a ratification plan. Capstone cannot decode it either, so
+version of the same reason: Zibi is in no profile. Its specification
+reached 1.0, released for ratification, on 2026-12-04; LLVM as of
+2026-12-02 still carries it as an *experimental* extension at 0.1, and
+the check matches the 1.0 text. Capstone cannot decode it either, so
 like the Zilx entries this check suggests an instruction the
 disassembler alongside it could not read back. Every figure here is an
 `-m zibi` figure.

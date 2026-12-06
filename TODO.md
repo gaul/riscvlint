@@ -3982,7 +3982,7 @@ its number next to it: 0 of 108,165,211 instructions.
 in one instruction with K as a five-bit immediate. RV64I has no
 compare-immediate-and-branch, so a comparison against a constant has to
 materialize it into a register first. This is that shape, and it is the
-reason the extension is proposed.
+reason for the extension.
 
 ### How it was found
 
@@ -4005,21 +4005,24 @@ what entry 28's check reports. Asking what a one-instruction form for
 | condition | equality only -- `ZibiCond` is `isIntEqualitySetCC` |
 | immediate | `imm5_zibi`: 1..31, **or -1** |
 | encoding | funct3 010 and 011 in OPC_BRANCH, four bytes, B-type |
-| status | `RISCVExperimentalExtension` at **0.1** |
+| status | `RISCVExperimentalExtension` at **0.1**; the specification is 1.0, released for ratification 2026-12-04 |
 | profiles | none |
 | capstone | does not decode it |
 
 Zero is absent from the immediate range deliberately, and the evidence
-is `imm5_zibi`'s own predicate rather than a specification, there being
-none to read: `(Imm != 0 && isUInt<5>(Imm)) || Imm == -1`. `beq rs,x0`
+was `imm5_zibi`'s own predicate, there being no specification to read
+when this was written: `(Imm != 0 && isUInt<5>(Imm)) || Imm == -1`. The
+1.0 text agrees: a `cimm` of 0 encodes -1, and 1 to 31 themselves.
+`beq rs,x0`
 already compares against zero, so the encoding spends that slot on -1.
 The detail is worth having -- a check that assumed a plain five-bit
 unsigned field would miss every -1 and would wrongly offer a fold for
 every comparison against zero, which is a population of its own that
 `beqz` already covers. 18 of libmozsqlite3's 726 sites are -1.
 
-Zibi is a stage earlier than Zilx: 0.1 and experimental against a
-ratification plan. Both are in no profile, so this check reads the
+Zibi was a stage earlier than Zilx when the check was written, 0.1 and
+experimental in LLVM, and has since passed it: 1.0, released for
+ratification. Both are in no profile, so this check reads the
 extension set the same way the three Zilx checks do -- positively
 present, not merely un-denied -- and reports nothing under any object's
 own declaration.

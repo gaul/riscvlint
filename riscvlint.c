@@ -1881,9 +1881,8 @@ bool riscvlint_parse_ext_name(const char *name, unsigned *exts)
         // Zilx is in no profile -- not RVA20, RVA22, RVA23 or RVB23 --
         // so it is named on its own and never arrives with one.
         { "zilx",  RISCVLINT_EXT_ZILX },
-        // Zibi is in no profile either, and is a stage earlier than
-        // Zilx: LLVM has it as an RISCVExperimentalExtension at 0.1,
-        // where Zilx at least has a ratification plan behind it.
+        // Zibi is in no profile either. Its specification is 1.0,
+        // released for ratification; LLVM still has it experimental.
         { "zibi",  RISCVLINT_EXT_ZIBI },
         // Zacas is ratified rather than experimental, and still in no
         // profile -- RVA23 does not mandate it. Same treatment as the
@@ -5009,11 +5008,10 @@ bool check_const_eq_branch(riscvlint_state *state, const cs_insn *insn,
                            riscvlint_finding *finding)
 {
     // Positively present, not merely un-denied, for the reason
-    // check_indexed_load states at length -- and more so here. Zibi is
-    // in no profile and LLVM carries it as an experimental extension at
-    // 0.1, where Zilx at least has a ratification plan; the permissive
-    // reading would put 177,581 findings across the corpus, 47,115 of
-    // them in libxul alone, for an instruction no target can execute.
+    // check_indexed_load states at length. Zibi is in no profile, and
+    // the permissive reading would put 177,581 findings across the
+    // corpus, 47,115 of them in libxul alone, for an instruction no
+    // target can execute.
     if (!(riscvlint_state_extensions(state) & RISCVLINT_EXT_ZIBI))
         return false;
     if (insn->size != 2 && insn->size != 4) return false;
