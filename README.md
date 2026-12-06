@@ -280,9 +280,9 @@ with `make tools`. [tools.md](tools.md) describes each, and the
 
 Compiler changes whose commit message credits riscvlint:
 
-* Firefox (SpiderMonkey): [commits](https://github.com/mozilla-firefox/firefox/search?q=riscvlint&type=commits)
-* LLVM: [commits](https://github.com/llvm/llvm-project/search?q=riscvlint&type=commits)
-* V8: [commits](https://github.com/v8/v8/search?q=riscvlint&type=commits)
+* [Firefox (SpiderMonkey)](https://github.com/mozilla-firefox/firefox/search?q=riscvlint&type=commits)
+* [LLVM](https://github.com/llvm/llvm-project/search?q=riscvlint&type=commits)
+* [V8](https://github.com/v8/v8/search?q=riscvlint&type=commits)
 
 ## References
 
