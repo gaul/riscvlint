@@ -294,3 +294,9 @@ Compiler changes whose commit message credits riscvlint:
 * [Capstone disassembly framework](https://www.capstone-engine.org/) - library to parse instructions
 * [armlint](https://github.com/gaul/armlint) - AArch64 equivalent, and the source of these tools
 * [x86lint](https://github.com/gaul/x86lint) - x86-64 equivalent
+
+## License
+
+Copyright (C) 2026 Andrew Gaul
+
+Licensed under the Apache License, Version 2.0
