@@ -1293,6 +1293,14 @@ bool check_udiv_pow2(riscvlint_state *state, const cs_insn *insn,
 bool check_const_eq_branch(riscvlint_state *state, const cs_insn *insn,
                            riscvlint_finding *finding);
 
+// The same `li rc,K` + `beq`/`bne rx,rc,L` with rx dead as well, which
+// `c.addi rx,-K` + `c.beqz`/`c.bnez rx,L` does in four bytes with no
+// extension past C. Needs rx in x8-x15, K in -31..32 less zero, the
+// target in CB reach, and rc and rx dead on both successors. Defers to
+// check_const_eq_branch under Zibi. LLVM issue 105539.
+bool check_const_eq_to_addi(riscvlint_state *state, const cs_insn *insn,
+                            riscvlint_finding *finding);
+
 // The ordered half of the same shape, and the half that needs no
 // extension: `li rc,{0,1}` + `blt`/`bge`/`bltu`/`bgeu` against it,
 // where the comparison is already a zero test and x0 serves where the

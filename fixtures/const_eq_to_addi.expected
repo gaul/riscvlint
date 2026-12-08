@@ -1,0 +1,43 @@
+constant loaded for an equality branch c.beqz could make at offset: 0x0: -> addi a4, a4, -17 + beqz a4, 0xa (6 -> 4 bytes) (2 instructions)
+  li a5, 0x11
+  beq a4, a5, 0xa
+
+dead register definition at offset: 0x6: -> delete; nothing reads a4 (2 bytes) (1 instructions)
+  li a4, 1
+
+dead register definition at offset: 0x8: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 1
+
+dead register definition at offset: 0xc: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 2
+
+constant loaded for an equality branch c.beqz could make at offset: 0xe: -> addi a4, a4, -32 + bnez a4, 0x1a (8 -> 4 bytes) (2 instructions)
+  li a5, 0x20
+  bne a5, a4, 0x1a
+
+dead register definition at offset: 0x16: -> delete; nothing reads a4 (2 bytes) (1 instructions)
+  li a4, 1
+
+dead register definition at offset: 0x18: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 1
+
+dead register definition at offset: 0x1c: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 2
+
+dead register definition at offset: 0x24: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 1
+
+dead register definition at offset: 0x2a: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 2
+
+dead register definition at offset: 0x32: -> delete; nothing reads t1 (2 bytes) (1 instructions)
+  li t1, 1
+
+dead register definition at offset: 0x34: -> delete; nothing reads a5 (2 bytes) (1 instructions)
+  li a5, 1
+
+Optimization opportunities by type:
+      10  dead register definition
+       2  constant loaded for an equality branch c.beqz could make
+
+12 optimization opportunities in 25 instructions

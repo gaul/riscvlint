@@ -6088,6 +6088,126 @@ static void test_zero_eq_branch(csh handle)
                     NULL) == 0);
 }
 
+// check_const_eq_to_addi: li + beq/bne with both registers dead, which
+// c.addi + c.beqz/c.bnez does in four bytes.
+static void test_const_eq_to_addi(csh handle)
+{
+    riscvlint_finding f;
+    const unsigned C = RISCVLINT_EXT_DECLARED | RISCVLINT_EXT_C;
+
+    // c.li a5,17 ; beq a4,a5,.L ; c.li a4,1 ; c.li a5,1 ; ret ;
+    // .L: c.li a4,2 ; c.li a5,2 ; ret. Both successors redefine both.
+    static const uint8_t eq[] = {
+        0xc5, 0x47,                 // c.li a5,17
+        0x63, 0x05, 0xf7, 0x00,     // beq a4,a5,.L
+        0x05, 0x47, 0x85, 0x47,     // c.li a4,1 ; c.li a5,1
+        0x82, 0x80,                 // ret
+        0x09, 0x47, 0x89, 0x47,     // .L: c.li a4,2 ; c.li a5,2
+        0x82, 0x80,                 // ret
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, eq, sizeof eq, 0x1000,
+                     &f) == 1);
+    CHECK(strcmp(f.replacement,
+                 "addi a4, a4, -17 + beqz a4, 0x100c (6 -> 4 bytes)") == 0);
+    CHECK(f.insn_count == 2 && f.address == 0x1000);
+    CHECK(strcmp(f.title,
+                 "constant loaded for an equality branch c.beqz could make")
+          == 0);
+    CHECK(run_window_exts(handle, check_const_eq_to_addi, eq, sizeof eq,
+                          0x1000, C, NULL) == 1);
+    // No C, nothing to compress into.
+    CHECK(run_window_exts(handle, check_const_eq_to_addi, eq, sizeof eq,
+                          0x1000, RISCVLINT_EXT_DECLARED, NULL) == 0);
+    // Zibi's beqi does it without spending a4, and the Zibi check says so.
+    CHECK(run_window_exts(handle, check_const_eq_to_addi, eq, sizeof eq,
+                          0x1000, C | RISCVLINT_EXT_ZIBI, NULL) == 0);
+    CHECK(run_zibi(handle, eq, sizeof eq, C | RISCVLINT_EXT_ZIBI, NULL));
+
+    // The constant first and bne: bnez.
+    static const uint8_t ne[] = {
+        0xc5, 0x47, 0x63, 0x95, 0xe7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, ne, sizeof ne, 0x1000,
+                     &f) == 1);
+    CHECK(strcmp(f.replacement,
+                 "addi a4, a4, -17 + bnez a4, 0x100c (6 -> 4 bytes)") == 0);
+
+    // Both ends of the range. li a5,32 is wide and outside Zibi's range,
+    // so Zibi does not suppress it; -31 is c.li's.
+    static const uint8_t wide[] = {
+        0x93, 0x07, 0x00, 0x02,     // li a5,32
+        0x63, 0x05, 0xf7, 0x00,     // beq a4,a5,.L
+        0x05, 0x47, 0x85, 0x47, 0x82, 0x80,
+        0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window_exts(handle, check_const_eq_to_addi, wide, sizeof wide,
+                          0x1000, C | RISCVLINT_EXT_ZIBI, &f) == 1);
+    CHECK(strcmp(f.replacement,
+                 "addi a4, a4, -32 + beqz a4, 0x100e (8 -> 4 bytes)") == 0);
+    static const uint8_t neg[] = {
+        0x85, 0x57, 0x63, 0x05, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, neg, sizeof neg, 0x1000,
+                     &f) == 1);
+    CHECK(strcmp(f.replacement,
+                 "addi a4, a4, 31 + beqz a4, 0x100c (6 -> 4 bytes)") == 0);
+
+    // Not reported: -32, whose negation c.addi cannot hold; t1, which
+    // c.beqz cannot name; an ordered branch; a target past CB reach; a4
+    // read on the fall-through, and on the taken path; a5 read on the
+    // fall-through; and a branch into the branch.
+    static const uint8_t m32[] = {
+        0x81, 0x57, 0x63, 0x05, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, m32, sizeof m32, 0x1000,
+                     NULL) == 0);
+    static const uint8_t t1[] = {
+        0xc5, 0x47, 0x63, 0x05, 0xf3, 0x00, 0x05, 0x43, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x43, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, t1, sizeof t1, 0x1000,
+                     NULL) == 0);
+    static const uint8_t lt[] = {
+        0xc5, 0x47, 0x63, 0x45, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, lt, sizeof lt, 0x1000,
+                     NULL) == 0);
+    static const uint8_t far[] = {
+        0xc5, 0x47, 0x63, 0x02, 0xf7, 0x10, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, far, sizeof far, 0x1000,
+                     NULL) == 0);
+    static const uint8_t rxft[] = {
+        0xc5, 0x47, 0x63, 0x05, 0xf7, 0x00, 0x3a, 0x85, 0x85, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, rxft, sizeof rxft,
+                     0x1000, NULL) == 0);
+    static const uint8_t rxtk[] = {
+        0xc5, 0x47, 0x63, 0x05, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0x82, 0x80, 0x3a, 0x85, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, rxtk, sizeof rxtk,
+                     0x1000, NULL) == 0);
+    static const uint8_t rcft[] = {
+        0xc5, 0x47, 0x63, 0x05, 0xf7, 0x00, 0x3e, 0x85, 0x05, 0x47,
+        0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, rcft, sizeof rcft,
+                     0x1000, NULL) == 0);
+    static const uint8_t target[] = {
+        0xc5, 0x47, 0x63, 0x05, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
+        0xe5, 0xbf, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_const_eq_to_addi, target, sizeof target,
+                     0x1000, NULL) == 0);
+}
+
 // check_slli_srli_to_andi: an equal shift pair keeping eleven bits or
 // fewer, which one andi keeps.
 static void test_slli_srli_to_andi(csh handle)
@@ -7777,6 +7897,7 @@ int main(void)
     test_push_run(handle);
     test_zero_for_store(handle);
     test_zero_eq_branch(handle);
+    test_const_eq_to_addi(handle);
     test_slli_srli_to_andi(handle);
     test_branch_to_minmax(handle);
     test_const_for_imm(handle);

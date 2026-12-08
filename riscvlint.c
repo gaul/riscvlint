@@ -5086,6 +5086,78 @@ bool check_const_eq_branch(riscvlint_state *state, const cs_insn *insn,
     return true;
 }
 
+// The same pair where the compared register dies too: subtracting the
+// constant from it and testing for zero is `c.addi rx,-K` + `c.beqz rx`,
+// two compressed instructions where `li` + `beq` cannot compress the
+// branch. rx - K == 0 exactly when rx == K, wrapping included.
+bool check_const_eq_to_addi(riscvlint_state *state, const cs_insn *insn,
+                            riscvlint_finding *finding)
+{
+    if (!riscvlint_may_use(state, RISCVLINT_EXT_C)) return false;
+    if (insn->size != 2 && insn->size != 4) return false;
+
+    uint32_t w1;
+    if (!riscvlint_word_at(state, insn->address, &w1)) return false;
+    unsigned rc;
+    int64_t val;
+    if (!decode_const(w1, insn->size, &rc, &val)) return false;
+    // -K has to be c.addi's nonzero six-bit immediate, so K is -31..32
+    // less zero, which check_zero_eq_branch takes. The range keeps lui
+    // out, as zibi_immediate's does.
+    if (val == 0 || val < -31 || val > 32) return false;
+    // Under Zibi, beqi does this without spending rx, and
+    // check_const_eq_branch's conditions are a subset of these.
+    if ((riscvlint_state_extensions(state) & RISCVLINT_EXT_ZIBI) &&
+        zibi_immediate(val))
+        return false;
+    if (rc == 2 || rc == 3 || rc == 4) return false;
+
+    uint64_t second = insn->address + insn->size;
+    uint32_t w2;
+    if (!riscvlint_word_at(state, second, &w2)) return false;
+    unsigned len2 = rv_insn_len(w2);
+    unsigned brs1, brs2, bf3;
+    int64_t off;
+    if (!rv_decode_cond_branch(w2, len2, &brs1, &brs2, &bf3, &off))
+        return false;
+    if (bf3 != 0u && bf3 != 1u) return false;
+    unsigned rx;
+    if (brs2 == rc && brs1 != rc) rx = brs1;
+    else if (brs1 == rc && brs2 != rc) rx = brs2;
+    else return false;
+    // rx in x8-x15 and the target in CB reach, priced from the
+    // displacement as encoded now. Deleting two bytes of a wide `li`
+    // leaves a forward displacement as it was and shortens a backward
+    // one, so this can only understate the reach.
+    if (rv_branch_encoded_size(bf3, rx, 0, off) != 2) return false;
+
+    if (riscvlint_is_branch_target(state, second)) return false;
+    if (riscvlint_is_relocated(state, insn->address) ||
+        riscvlint_is_relocated(state, second))
+        return false;
+
+    // The constant is no longer loaded and rx no longer holds its value,
+    // so both have to be dead on both successors.
+    uint64_t fallthrough = second + len2;
+    uint64_t taken = second + (uint64_t)off;
+    if (riscvlint_liveness(state, fallthrough, rc) != RISCVLINT_LIVE_DEAD ||
+        riscvlint_liveness(state, taken, rc) != RISCVLINT_LIVE_DEAD ||
+        riscvlint_liveness(state, fallthrough, rx) != RISCVLINT_LIVE_DEAD ||
+        riscvlint_liveness(state, taken, rx) != RISCVLINT_LIVE_DEAD)
+        return false;
+
+    // The branch names two registers and so was four bytes.
+    unsigned before = insn->size + len2;
+    finding->title = "constant loaded for an equality branch c.beqz could make";
+    finding->address = insn->address;
+    finding->insn_count = 2;
+    snprintf(finding->replacement, sizeof finding->replacement,
+             "addi %s, %s, %lld + %s %s, 0x%" PRIx64 " (%u -> 4 bytes)",
+             rv_reg_name(rx), rv_reg_name(rx), (long long)-val,
+             bf3 == 0u ? "beqz" : "bnez", rv_reg_name(rx), taken, before);
+    return true;
+}
+
 // The branch against x0 that an ordered comparison against 0 or 1 is.
 // RV64I has no compare-immediate-and-branch -- that is Zibi's subject,
 // and Zibi is equality-only -- but against these two constants no
@@ -9110,6 +9182,7 @@ static const riscvlint_check_fn riscvlint_checks[] = {
     check_const_mul_to_shadd,
     check_udiv_pow2,
     check_const_eq_branch,
+    check_const_eq_to_addi,
     check_const_ord_branch,
     check_slli_srli_to_zexth,
     check_slli_srai_to_sext,

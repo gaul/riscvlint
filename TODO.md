@@ -35,7 +35,7 @@ records where a first figure was wrong and why.
 
 ## Findings by check
 
-Of the fifty-five checks, the table lists the forty-six that report
+Of the fifty-six checks, the table lists the forty-seven that report
 something over the corpus. Twelve of those -- the jump pair, the
 constant chain, the no-op, the push run, the zero store, the zero
 branch, the andi pair, the max clamp, the immediate operand, the mask,
@@ -76,6 +76,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [instruction compressible to a base C form](checks.md#instruction-compressible-to-a-base-c-form) | 33,792 | 1,235 | 2,961,593 | 2,996,620 | 5,993,240 | all |
 | [call pair foldable to jal](checks.md#call-pair-foldable-to-jal) | 120,580 | 171,665 | 56 | 292,301 | 1,169,204 | assumed |
 | [redundant stack-pointer restore](checks.md#redundant-stack-pointer-restore) | 204,543 | 11,683 | 0 | 216,226 | 864,904 | all |
+| [constant loaded for an equality branch c.beqz could make](checks.md#constant-loaded-for-an-equality-branch-cbeqz-could-make) | 63,298 | 1,298 | 293 | 64,889 | 131,734 | all |
 | [computation a live register already holds](checks.md#computation-a-live-register-already-holds) | 42,573 | 3,450 | 4,915 | 50,938 | 106,004 | all |
 | [call through t0 that pops the return-address stack](checks.md#call-through-t0-that-pops-the-return-address-stack) | 1 | 0 | 48,207 | 48,208 | 0 | all |
 | [instruction compressible to a Zcb form](checks.md#instruction-compressible-to-a-zcb-form) | 706 | 181 | 29,762 | 30,649 | 61,298 | all |
@@ -119,12 +120,12 @@ the row where no finding does and the arithmetic is uniform instead.
 | [pushes one stack adjustment would do](checks.md#pushes-one-stack-adjustment-would-do) | 0 | 0 | 12 | 12 | 28 | all |
 | [zero loaded for an equality branch](checks.md#zero-loaded-for-an-equality-branch) | 9 | 0 | 0 | 9 | 24 | all |
 | [slli + srli foldable to andi](checks.md#slli--srli-foldable-to-andi) | 0 | 1 | 0 | 1 | 4 | all |
-| **total** | **521,646** | **196,633** | **3,147,682** | **3,865,961** | **8,782,218** | |
+| **total** | **584,944** | **197,931** | **3,147,975** | **3,930,850** | **8,913,952** | |
 
-Do not read the total row as a result. One row is 78% of it, and that
+Do not read the total row as a result. One row is 76% of it, and that
 row is Go's assembler declining to select RVC at all, which is a
-different kind of finding from the forty-five around it. The second row
-is 8% and belongs to the linker. The `assumed` in the call-pair row is
+different kind of finding from the forty-six around it. The second row
+is 7% and belongs to the linker. The `assumed` in the call-pair row is
 the one byte figure that is arithmetic rather than measurement: that
 check prints no size, and every site is eight bytes in and four out
 except a handful of `jalr ra,0(ra)` that were already two.
@@ -2557,12 +2558,12 @@ hand, so the 9,988 above stays the miner's figure.
 
 # Remaining candidates
 
-None. Fifty-five checks, the two audits of entry 53 and the LR/SC audit
+None. Fifty-six checks, the two audits of entry 53 and the LR/SC audit
 are implemented,
 36 to 47 being the twelve from the JetStream corpus above, 48 to 52
 the five from the SpiderMonkey corpus, 54 a SpiderMonkey patch's, 55 a
-probe for what only RISC-V has, and 56 and 57 the ISA manual's and
-RISE's optimization guide's advice, and
+probe for what only RISC-V has, 56 and 57 the ISA manual's and
+RISE's optimization guide's advice, and 58 an LLVM issue's, and
 everything this file sized over the package corpus is either written or
 recorded as rejected with the evidence that rejected it. Thirteen of
 the package entries, 23 to 35, did not come from a corpus probe at all:
@@ -5152,6 +5153,48 @@ after the copy folded the branch. 169 of libllvm20's compare x0 with
 itself, `beq zero,zero` and `bne zero,zero`, which no other object
 has. A branch to the next instruction is check_transfer_to_next's,
 which deletes it whatever it compares, and is not reported here.
+
+## 58. A constant compared by subtracting it from a dead register -- 64,889  [implemented]
+
+From LLVM issue 105539 (and 158728, its duplicate): `li rc,K` +
+`beq`/`bne rx,rc,L` where rx dies too is `c.addi rx,-K` +
+`c.beqz`/`c.bnez rx,L`. The branch names two registers, so `li` +
+`beq` cannot compress it; subtracting first makes it a zero test.
+Found auditing both trackers' RISC-V missed-optimization reports for
+binary-local shapes.
+
+| object | sites | wide `li` |
+|---|---:|---:|
+| libxul | 16,207 | 100 |
+| debian-libllvm22 | 16,141 | 258 |
+| ubuntu-libllvm22 | 15,257 | 237 |
+| libllvm20 | 14,717 | 212 |
+| the other nine C++ objects | 976 | 29 |
+| Rust | 1,298 | 8 |
+| Go | 293 | 134 |
+| **total** | **64,889** | **978** |
+
+131,734 bytes: 63,911 sites at `(6 -> 4)` and 978 at `(8 -> 4)`.
+Liveness takes most of the shape. libxul has 161,360 `li K` + `beq`/`bne`
+pairs with K in range and rx in x8-x15, and 16,207 keep both registers
+dead on both successors. GCC emits the shape far less: a probe version
+of the check over GCC-built binaries from the K3 board found bash 18, libc 54, libcrypto 113, python3.14
+170.
+
+Under `-m zibi` it defers wherever K is in `beqi`'s range, since
+`beqi` keeps rx and the Zibi check's conditions are a subset of these.
+
+The same audit sized four other shapes and rejected them:
+
+| shape | tracker | sites |
+|---|---|---:|
+| frame reserved and released with nothing between | GCC 94173 | 0 |
+| `j` to a `ret` | GCC 127375 | 917 libxul, 178 Go `compile`; saves no bytes |
+| wide load then `andi 255` | LLVM 208549 | 229 Go `compile`, 11 libxul |
+| `fmv.d.x f,zero` + `fsd` | GCC 110748 | 140 libxul, 16 Go `compile` |
+
+The SWAR zero-byte test (LLVM 220555, GCC 125178) has an `orc.b` form,
+but it needs Zbb, which no corpus object declares.
 
 # Ranked for C++ and Rust specifically
 

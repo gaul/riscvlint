@@ -3,7 +3,7 @@
 A RISC-V analogue of [armlint](https://github.com/gaul/armlint): a static
 checker for missed peephole opportunities in riscv64 binaries.
 
-Fifty-five checks and three audits (`-a imm`, `-a const`, `-a lrsc`) are
+Fifty-six checks and three audits (`-a imm`, `-a const`, `-a lrsc`) are
 implemented,
 and the ledger's candidate list is empty.
 [TODO.md](TODO.md) is that ledger:
@@ -32,6 +32,7 @@ rejected.
 | [`li K` + `beq`/`bne`](checks.md#constant-loaded-for-one-equality-branch) | `beqi`/`bnei` (Zibi) |
 | [`li 0`/`1` + `blt`/`bge`/`bltu`/`bgeu`](checks.md#constant-loaded-for-a-branch-against-zero) | the same branch against x0, or `beqz`/`bnez` |
 | [`li 0` + `beq`/`bne`](checks.md#zero-loaded-for-an-equality-branch) | `beqz`/`bnez` |
+| [`li K` + `beq`/`bne` with both registers dead](checks.md#constant-loaded-for-an-equality-branch-cbeqz-could-make) | `c.addi rx, -K` + `c.beqz`/`c.bnez` |
 | [`li 2^k` + `divu`/`divuw`/`remu`/`remuw`](checks.md#unsigned-divide-or-remainder-by-a-power-of-two) | `srli`/`srliw`/`andi` |
 | [`not` + `and`/`or`/`xor`](checks.md#not--andorxor-foldable-to-andnornxnor) | `andn`/`orn`/`xnor` (Zbb) |
 | [`slli` + `srai` by 56 or 48](checks.md#slli--srai-foldable-to-sextb-or-sexth) | `sext.b`/`sext.h` (Zbb) |

@@ -416,6 +416,32 @@ entry 54 the check goes from 1,649 to 2,436, still all TurboFan.
 The walks that follow one stop most often at a deoptimization exit,
 a call the walk cannot see past.
 
+## constant loaded for an equality branch c.beqz could make
+
+`li rc,K` + `beq`/`bne rx,rc,L` where rx dies as well: `c.addi rx,-K` +
+`c.beqz`/`c.bnez rx,L`. The branch names two registers, so it cannot
+compress; subtracting K first turns it into a zero test, which can.
+`rx - K` is zero exactly when `rx == K`, wrapping included. From LLVM
+issue 105539. From ripgrep:
+
+```
+ 7ca38: li a1, 24
+ 7ca3a: bne a0, a1, 0x7c9ba   -> addi a0, a0, -24 + bnez a0, 0x7c9ba (6 -> 4 bytes)
+```
+
+K is -31 through 32 less zero, so that -K fits `c.addi`; zero is the
+entry above's. rx has to be one of x8-x15 and the target within
+`c.beqz`'s reach, judged from the displacement as encoded now, which
+deleting a wide `li` can only shorten. Both registers must be dead on
+both successors. Needs only C. Under Zibi it leaves the sites `beqi`
+can take to the Zibi check, which does not spend rx.
+
+Population: **64,889** sites -- 63,298 C++, 1,298 Rust, 293 Go --
+worth 131,734 bytes, fourth in the [table of findings](TODO.md#findings-by-check). 16,207 are in libxul and
+46,115 in the three libLLVMs. 978 are a wide `li` at `(8 -> 4)`, the
+rest `(6 -> 4)`. Liveness is the filter: libxul has 161,360 pairs of the
+right shape with rx in x8-x15.
+
 ## unsigned divide or remainder by a power of two
 
 `li rc,2^k` +
