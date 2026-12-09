@@ -1,4 +1,4 @@
-constant loaded for an equality branch c.beqz could make at offset: 0x0: -> addi a4, a4, -17 + beqz a4, 0xa (6 -> 4 bytes) (2 instructions)
+constant loaded for an equality branch c.beqz could make at offset: 0x0: -> addi a4, a4, -17; beqz a4, 0xa (6 -> 4 bytes) (2 instructions)
   li a5, 0x11
   beq a4, a5, 0xa
 
@@ -11,7 +11,7 @@ dead register definition at offset: 0x8: -> delete; nothing reads a5 (2 bytes) (
 dead register definition at offset: 0xc: -> delete; nothing reads a5 (2 bytes) (1 instructions)
   li a5, 2
 
-constant loaded for an equality branch c.beqz could make at offset: 0xe: -> addi a4, a4, -32 + bnez a4, 0x1a (8 -> 4 bytes) (2 instructions)
+constant loaded for an equality branch c.beqz could make at offset: 0xe: -> addi a4, a4, -32; bnez a4, 0x1a (8 -> 4 bytes) (2 instructions)
   li a5, 0x20
   bne a5, a4, 0x1a
 

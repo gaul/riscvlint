@@ -112,7 +112,8 @@
 //          the value its source held when it began (see popcount_edits
 //          for what of that rewrite runs).
 //   branch the control-flow rewrites: a branch its operands decide, a
-//          constant or a comparison made for one branch, a branch over
+//          constant or a comparison made for one branch, a constant
+//          subtracted for c.beqz from a register that dies, a branch over
 //          a jump, a transfer to the next instruction or to a jump, the
 //          jump and call pairs that fold to j and jal, a branch over a
 //          move that max or min does, and a tail every jump to one label
@@ -1705,7 +1706,7 @@ static void plant_branch(void)
     }
     unsigned r = breg(), x = sreg(), c = breg();
     unsigned f3 = branch_f3[rr(6)];
-    switch (rr(10)) {
+    switch (rr(11)) {
     case 0:                                     // decided by its operands
         push_branch_to(f3, r, coin(3) ? X0 : r, 0);
         break;
@@ -1788,6 +1789,32 @@ static void plant_branch(void)
             break;
         }
         }
+        break;
+    }
+    case 9: {                                   // li K + beq/bne, both dying
+        // x mostly in a0..a5, which c.beqz can name, and now and then
+        // set at or next to K so that the branch is taken. Both paths
+        // reach new values of x and c unless x is left live; the xori
+        // the fall-through runs makes the two paths differ.
+        unsigned rx = coin(4) ? breg() : A0 + rr(6), k = breg(), d = breg();
+        while (k == rx) {
+            k = breg();
+        }
+        while (d == rx || d == k) {
+            d = breg();
+        }
+        int32_t v = (int32_t)rr(64) - 31;
+        if (coin(2)) {
+            push(li(rx, v + (int32_t)rr(3) - 1));
+        }
+        push(li(k, v));
+        bool first = coin(2);
+        push_branch_to(rr(2), first ? k : rx, first ? rx : k, 2);
+        push(enc_i(OP_IMM, 4, d, d, -1));
+        if (!coin(4)) {
+            push(li(rx, small_imm()));
+        }
+        push(li(k, small_imm()));
         break;
     }
     default:                                    // a call pair
@@ -4533,6 +4560,7 @@ static const mode_t_ modes[] = {
     { "branch", { "conditional branch whose operands fix its outcome",
                   "constant loaded for a branch against zero",
                   "zero loaded for an equality branch",
+                  "constant loaded for an equality branch c.beqz could make",
                   "comparison a branch could have made",
                   "conditional branch over an unconditional jump",
                   "transfer to the instruction that follows it",

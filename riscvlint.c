@@ -5152,7 +5152,7 @@ bool check_const_eq_to_addi(riscvlint_state *state, const cs_insn *insn,
     finding->address = insn->address;
     finding->insn_count = 2;
     snprintf(finding->replacement, sizeof finding->replacement,
-             "addi %s, %s, %lld + %s %s, 0x%" PRIx64 " (%u -> 4 bytes)",
+             "addi %s, %s, %lld; %s %s, 0x%" PRIx64 " (%u -> 4 bytes)",
              rv_reg_name(rx), rv_reg_name(rx), (long long)-val,
              bf3 == 0u ? "beqz" : "bnez", rv_reg_name(rx), taken, before);
     return true;

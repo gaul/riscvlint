@@ -6108,7 +6108,7 @@ static void test_const_eq_to_addi(csh handle)
     CHECK(run_window(handle, check_const_eq_to_addi, eq, sizeof eq, 0x1000,
                      &f) == 1);
     CHECK(strcmp(f.replacement,
-                 "addi a4, a4, -17 + beqz a4, 0x100c (6 -> 4 bytes)") == 0);
+                 "addi a4, a4, -17; beqz a4, 0x100c (6 -> 4 bytes)") == 0);
     CHECK(f.insn_count == 2 && f.address == 0x1000);
     CHECK(strcmp(f.title,
                  "constant loaded for an equality branch c.beqz could make")
@@ -6131,7 +6131,7 @@ static void test_const_eq_to_addi(csh handle)
     CHECK(run_window(handle, check_const_eq_to_addi, ne, sizeof ne, 0x1000,
                      &f) == 1);
     CHECK(strcmp(f.replacement,
-                 "addi a4, a4, -17 + bnez a4, 0x100c (6 -> 4 bytes)") == 0);
+                 "addi a4, a4, -17; bnez a4, 0x100c (6 -> 4 bytes)") == 0);
 
     // Both ends of the range. li a5,32 is wide and outside Zibi's range,
     // so Zibi does not suppress it; -31 is c.li's.
@@ -6144,7 +6144,7 @@ static void test_const_eq_to_addi(csh handle)
     CHECK(run_window_exts(handle, check_const_eq_to_addi, wide, sizeof wide,
                           0x1000, C | RISCVLINT_EXT_ZIBI, &f) == 1);
     CHECK(strcmp(f.replacement,
-                 "addi a4, a4, -32 + beqz a4, 0x100e (8 -> 4 bytes)") == 0);
+                 "addi a4, a4, -32; beqz a4, 0x100e (8 -> 4 bytes)") == 0);
     static const uint8_t neg[] = {
         0x85, 0x57, 0x63, 0x05, 0xf7, 0x00, 0x05, 0x47, 0x85, 0x47,
         0x82, 0x80, 0x09, 0x47, 0x89, 0x47, 0x82, 0x80,
@@ -6152,7 +6152,7 @@ static void test_const_eq_to_addi(csh handle)
     CHECK(run_window(handle, check_const_eq_to_addi, neg, sizeof neg, 0x1000,
                      &f) == 1);
     CHECK(strcmp(f.replacement,
-                 "addi a4, a4, 31 + beqz a4, 0x100c (6 -> 4 bytes)") == 0);
+                 "addi a4, a4, 31; beqz a4, 0x100c (6 -> 4 bytes)") == 0);
 
     // Not reported: -32, whose negation c.addi cannot hold; t1, which
     // c.beqz cannot name; an ordered branch; a target past CB reach; a4

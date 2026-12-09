@@ -426,7 +426,7 @@ issue 105539. From ripgrep:
 
 ```
  7ca38: li a1, 24
- 7ca3a: bne a0, a1, 0x7c9ba   -> addi a0, a0, -24 + bnez a0, 0x7c9ba (6 -> 4 bytes)
+ 7ca3a: bne a0, a1, 0x7c9ba   -> addi a0, a0, -24; bnez a0, 0x7c9ba (6 -> 4 bytes)
 ```
 
 K is -31 through 32 less zero, so that -K fits `c.addi`; zero is the
