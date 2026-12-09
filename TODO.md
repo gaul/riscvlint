@@ -1638,8 +1638,12 @@ folded. `i < length()` is the loop's own condition, so it never runs.
 The stack probe did not become an audit: it needs Go and V8 excluded
 to say anything. The LR/SC one did, as `-a lrsc`, once V8's four turned
 out to be a loop worth fixing there: it leaves the exit branch alone and
-reports those four, and a spin lock in the corpus's libxul that
-branches back to its own `lr`.
+reports those four. It also reported a spin lock in the corpus's
+libxul, SpiderMonkey's `MonotonicNow` at 0x6b83d16, which turned out
+sound: LLVM merged the wait loop's back edge into the compare-fail
+exit, so `lr.w.aq; bnez` goes back to the `lr` itself, and no `sc` runs
+when it is taken. A backward branch now counts only when it lands after
+the `lr`.
 
 Over JetStream 3's JIT code it reports nothing, and there is next to
 nothing for it to read: V8 at c4b5aac99ee emits six `lr` in 33,928,246

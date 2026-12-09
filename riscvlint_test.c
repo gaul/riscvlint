@@ -7166,16 +7166,27 @@ static void test_lrsc_audit(csh handle)
     CHECK(!run_audit(handle, check_lrsc_audit, once, sizeof once, 0, LRSC,
                      &f));
 
-    // A branch back to the lr before the sc spins inside the loop; one
-    // back past the loop's start is the compare-fail exit.
+    // A branch back into the sequence before the sc spins inside it.
+    // One back to the lr is a spin lock waiting, libxul's MonotonicNow,
+    // and one back past the loop's start is the compare-fail exit:
+    // both start the sequence again before any sc runs.
     static const uint8_t spin[] = {
-        LR_W, 0x75, 0xfe,                  // c.bnez a2,-4
-        SC_W, 0xfd, 0xfa,                  // c.bnez a3,-10
+        LR_W, 0x13, 0x07, 0x16, 0x00,      // addi a4,a2,1
+        0x75, 0xfe,                        // c.bnez a2,-4
+        SC_W, 0xed, 0xfa,                  // c.bnez a3,-14
         RET,
     };
     CHECK(run_audit(handle, check_lrsc_audit, spin, sizeof spin, 0, LRSC, &f));
     CHECK(strcmp(f.title, "LR/SC loop with a backward branch before the sc "
                           "(lrsc audit)") == 0);
+    CHECK(strcmp(f.replacement, "branch back to 0x1004 before the sc") == 0);
+    static const uint8_t wait[] = {
+        LR_W, 0x75, 0xfe,                  // c.bnez a2,-4
+        SC_W, 0xfd, 0xfa,                  // c.bnez a3,-10
+        RET,
+    };
+    CHECK(!run_audit(handle, check_lrsc_audit, wait, sizeof wait, 0, LRSC,
+                     &f));
     static const uint8_t leave[] = {
         LR_W, 0xe3, 0x1c, 0xb6, 0xfe,      // bne a2,a1,-8
         SC_W, RETRY2, RET,

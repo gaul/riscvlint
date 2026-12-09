@@ -9043,10 +9043,12 @@ bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
     unsigned rt, ra, width, aq, rl;
     if (!rv_decode_lr(w, insn->size, &rt, &ra, &width, &aq, &rl)) return false;
 
-    // First violation of each kind, and the backward branches between
-    // the lr and the sc, which count only if they stay inside the loop.
-    uint64_t bad[4] = {0}, back[4];
-    unsigned nback = 0, n = 1;
+    // First violation of each kind, and the first backward branch that
+    // lands after the lr. One to the lr or ahead of it starts the
+    // sequence again before any sc runs, as the compare-fail exit does;
+    // a spin lock's wait back to its own lr is that.
+    uint64_t bad[4] = {0}, inner = 0;
+    unsigned n = 1;
     uint64_t at = lr + 4, sc = 0;
     bool mismatch = false;
     for (unsigned i = 0; i < LRSC_TO_SC && !sc; i++) {
@@ -9060,7 +9062,8 @@ bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
         } else if (rv_ends_region(w, len)) {
             return false;       // not laid out as a loop: nothing to count
         } else if (rv_decode_cond_branch(w, len, &r1, &r2, &f3, &off)) {
-            if (off <= 0 && nback < 4) back[nback++] = at + (uint64_t)off;
+            if (off <= 0 && at + (uint64_t)off > lr && !inner)
+                inner = at + (uint64_t)off;
         } else {
             int c = lrsc_class(w, len);
             if (c != LRSC_OK && !bad[c]) bad[c] = at;
@@ -9107,9 +9110,6 @@ bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
         n++;
         a += len;
     }
-    uint64_t inner = 0;
-    for (unsigned i = 0; i < nback; i++)
-        if (back[i] >= start) inner = back[i];
 
     char *out = finding->replacement;
     size_t cap = sizeof finding->replacement, used = 0;

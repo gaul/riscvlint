@@ -617,8 +617,8 @@ conforming core. The audit reports the loops that are not constrained:
   traps and emulates one does not lose the reservation every time
   round;
 * a fence or a system instruction;
-* a backward branch between the `lr` and the `sc` that stays inside the
-  loop, such as a spin back to the `lr` while a lock is held;
+* a backward branch between the `lr` and the `sc` that lands after the
+  `lr`, so that part of the sequence runs again before the `sc`;
 * an `sc` of another width or through another register than its `lr`.
 
 One finding per loop, at the loop's first instruction, titled by the
@@ -635,8 +635,9 @@ LR/SC loop longer than 16 instructions (lrsc audit) at offset: 0x885738: -> 18 i
 Three shapes are left alone. An `lr` with no `sc` laid out after it is
 not a loop: Go's atomic load is `lr.w.aq a0,(a0); ret`. Neither is a
 pair nothing retries. And a conditional branch between the pair that
-goes back *past* the loop's start is the compare-fail exit to an outer
-loop, which is how LLVM lays out most compare-exchanges; no `sc` runs
+goes back to the `lr` or past it starts the sequence again: the
+compare-fail exit to an outer loop, which is how LLVM lays out most
+compare-exchanges, or a spin lock waiting on its own `lr`. No `sc` runs
 when it is taken, so nothing can starve.
 
 The rule is about a guarantee, not about any one core, and many cores
@@ -644,5 +645,7 @@ are more lenient than it. That is what makes the audit worth running on
 a JIT: nothing at hand shows the fault. Over Ubuntu 26.10's libnode it
 reports four loops, V8's 8-bit compare-exchange at 18 instructions with
 the insertion mask rebuilt on every iteration; over the 31-object
-corpus it reports one, a spin lock in libxul that branches back to its
-own `lr`. TODO.md's entry on the two correctness probes has the sizing.
+corpus it reports none. It once reported libxul's spin lock in
+SpiderMonkey's `MonotonicNow`, which branches back to its own `lr` while
+the lock is held; that is the compare-fail exit with the outer loop
+merged into the retry, and is no longer reported. TODO.md's entry on the two correctness probes has the sizing.

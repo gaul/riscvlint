@@ -1814,7 +1814,7 @@ bool check_const_audit(riscvlint_state *state, const cs_insn *insn,
 // Store-Conditional Instructions"). A constrained loop is at most 16
 // instructions placed sequentially, runs only base I and its compressed
 // forms -- no load, store, fence or system instruction, and no backward
-// branch but the retry -- and its sc matches the lr in width and
+// branch into the sequence -- and its sc matches the lr in width and
 // address. An unconstrained loop "might never succeed" on a conforming
 // core, so the finding is a livelock a JIT or hand-written atomic can
 // ship without any core at hand showing it.
@@ -1823,9 +1823,10 @@ bool check_const_audit(riscvlint_state *state, const cs_insn *insn,
 // may be setup ahead of the lr, to the retry. Three shapes are left
 // alone. An lr with no sc laid out after it -- Go's atomic load is
 // `lr.w.aq a0,(a0); ret` -- and a pair nothing retries are not loops.
-// A conditional branch between the pair that goes back past the loop's
-// start is the compare-fail exit to an outer loop, LLVM's usual
-// compare-exchange; no sc runs when it is taken, so nothing starves.
+// A conditional branch between the pair that goes back to the lr or
+// past it starts the sequence again: the compare-fail exit to an outer
+// loop, LLVM's usual compare-exchange, or a spin lock's wait on its own
+// lr. No sc runs when it is taken, so nothing starves.
 // Reported as "... (lrsc audit)", titled by the first rule broken, with
 // every one in the detail.
 bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
