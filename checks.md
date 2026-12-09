@@ -53,10 +53,14 @@ before it is read. The walk starts at the target: a jump has no
 fall-through to ask about. The jr must not be a branch target and
 neither half may be relocated, as for the call.
 
-This is V8's shape. `MacroAssembler::BranchLong` spells every jump to
-a label not yet bound this way, and the JetStream corpus in TODO.md
-(entry 36) has 1,116,777 of them, every one inside `j`'s reach. The
-check reports 720,121: 426,516 in Maglev, 135,370 in TurboFan,
+This was V8's shape. At 5dba721424b, `MacroAssembler::BranchLong`
+spelled every jump to a label not yet bound this way once the
+trampoline pool had gone out, and the JetStream corpus in TODO.md
+(entry 36) has 1,116,777 of them, every one inside `j`'s reach. V8
+b3ea9977c24 fixed it; most of what the check still reports in V8 is
+unused trampoline-pool slots, and a sample of the rest is pool slots in
+use and switch tables. Over the
+5dba721424b dump the check reports 720,121: 426,516 in Maglev, 135,370 in TurboFan,
 115,518 in baseline, 40,284 in regexp code and 2,433 in wrappers,
 2.88 MB of its 151.6 MB. The rest lose to the walk, which answers
 UNKNOWN rather than DEAD where an indirect jump or a call comes

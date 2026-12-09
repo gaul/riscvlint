@@ -1718,7 +1718,7 @@ which is to the digit what check 3 reports over this corpus.
 
 | # | opportunity | estimate | where | status |
 |---|---|---:|---|---|
-| 36 | `auipc rd,hi` + `jr lo(rd)` to a target inside `j`'s reach | 1,116,777 | ML 703K, TF 224K, BL 111K, RE 73K | **implemented**, 720,121 |
+| 36 | `auipc rd,hi` + `jr lo(rd)` to a target inside `j`'s reach | 1,116,777 | ML 703K, TF 224K, BL 111K, RE 73K | **implemented**, 720,121; fixed in V8 |
 | 37 | a constant built in more instructions than `li` needs | 558,869 | ML 404K, TF 83K, BL 49K, RE 21K | **implemented**, 562,957 |
 | 38 | an instruction with no architectural effect | 812,586 | ML 764K | **implemented**, 812,586 |
 | 39 | a conditional branch whose target is an unconditional jump | 177,202 | ML 137K, TF 17K, RE 14K | **implemented**, 165,318 |
@@ -1747,10 +1747,12 @@ dead where control lands, and check_call_pair_to_jal asks no liveness
 question. A check for this shape has to, and its walk starts at the
 target rather than at the fall-through, since there is none.
 
-V8 emits it from `MacroAssembler::BranchLong`, which spells any jump
-to a label not yet bound this way because the distance is unknown when
-the bytes go out, and `Branch` defaults to `Label::kFar`; the Maglev
-deopt exits and TurboFan's out-of-line code are all forward labels.
+V8 at 5dba721424b emitted it from `MacroAssembler::BranchLong` for
+every branch to a label not yet bound once the code object's trampoline
+pool had gone out, because a `jal` after the pool had no trampoline to
+fall back on. The pool comes out within 4 KiB of the first pending
+short branch, so that was most forward branches in most code objects:
+Maglev's deopt exits and deferred code, TurboFan's out-of-line code.
 683,166 of the pairs sit under a conditional branch that skips exactly
 them, the inverted-condition spelling check 19 reads when the jump is a
 `j`; a three-part sample puts 55% of those targets inside the branch's
@@ -1767,6 +1769,25 @@ licenses a rewrite. In Maglev the first instruction of a deopt exit is
 usually a `li` into another register followed by a call, and the walk
 treats a call as possibly reading its arguments; t6 is not one, so most
 exits pass, and the ones that do not are the ones that jump on.
+
+### Fixed in V8 b3ea9977c24
+
+V8 b3ea9977c24, "[riscv] Keep forward jumps short after the trampoline
+pool" (2026-11-01, credited to riscvlint), emits a `jal` after the pool
+and keeps it in reach with a far-jump pool that `bind_to` routes it
+through when its label is further away. Over JetStream 3 at
+c4b5aac99ee, 33,928,246 instructions, the check reports 182,253.
+122,181 are `auipc t6,0; jr t6`, unused trampoline-pool slots that jump
+to themselves; a sample of the rest is slots in use and switch-table
+entries. Both are fixed-size by design, as the V8 commit says of the
+jumps it left.
+
+The conditional half is left. `Branch(Label*, Condition, Register,
+const Operand&, Label::Distance)` never reads its `distance`, so after
+the pool it still spells a conditional branch as the inverted branch
+over `BranchFar`, now a `jal`. check_branch_over_jump reports 494,289 of
+those in the same dump, and check_transfer_to_jump 170,709. How many
+`kNear` would reach has not been measured.
 
 ## 37. A constant built in more instructions than `li` needs -- 562,957  [implemented]
 
@@ -2182,9 +2203,11 @@ which are 30's Zibi shape and need the extension.
 ### What the corpus says about V8
 
 Nine habits of the riscv64 port account for 36, 37, 38, 40, 42, 45, 46
-and 47, each a CL as well as a check's finding. `BranchLong` emits
-`auipc`+`jr` for every unbound label where `bcc`+`j` would do, and `j`
-alone reaches any function in this corpus. Short builtin calls are
+and 47, each a CL as well as a check's finding. `BranchLong` emitted
+`auipc`+`jr` for every unbound label after the trampoline pool, where
+`bcc`+`j` would do and `j` alone reaches any function in this corpus;
+V8 b3ea9977c24 fixed that, and its conditional branches are still an
+inverted branch over a jump (entry 36). Short builtin calls are
 disabled whenever pointer compression is off (the
 `v8_enable_short_builtin_calls` clause in `BUILD.gn`), which is
 riscv64's default, so Maglev and TurboFan call every builtin through a
