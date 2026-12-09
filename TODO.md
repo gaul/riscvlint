@@ -1786,8 +1786,20 @@ The conditional half is left. `Branch(Label*, Condition, Register,
 const Operand&, Label::Distance)` never reads its `distance`, so after
 the pool it still spells a conditional branch as the inverted branch
 over `BranchFar`, now a `jal`. check_branch_over_jump reports 494,289 of
-those in the same dump, and check_transfer_to_jump 170,709. How many
-`kNear` would reach has not been measured.
+those in the same dump, and check_transfer_to_jump 170,709.
+
+A d8 at c4b5aac99ee with counters in that fallback and in `bind_to`
+(code unchanged; the `RootIndex` overload made to pass its `distance`
+on) ran the same JetStream 3 suite, whose dump check_branch_over_jump
+puts at 491,537. The fallback ran 658,738 times for a forward label and
+128,540 for a bound one out of reach, none of the latter `kNear`. 47,708
+of the forward ones, 7.2%, were `kNear`; 47,676 of those bound within
++/-4KB of the branch, 47,674 within +/-256 bytes, and 32 further. Of the
+611,030 `kFar`, 365,353 bound within +/-4KB. Honouring `kNear` would
+leave out about 47,700 jumps, a tenth of the findings, and needs a
+fallback for the 32. Within reach without the hint, 413,029 in all, is
+78,508 short of the findings; the rest come from elsewhere,
+unattributed.
 
 ## 37. A constant built in more instructions than `li` needs -- 562,957  [implemented]
 
