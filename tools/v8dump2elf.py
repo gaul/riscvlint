@@ -64,7 +64,8 @@ import sys
 
 LINE_RE = re.compile(r'^0x([0-9a-f]+)\s+([0-9a-f]+)\s+(.*)$')
 WORD_RE = re.compile(r'^([0-9a-f]{8})\s+(.*)$')
-PTR_RE = re.compile(r'^([0-9a-f]{16})\s+jump table entry\b')
+# The printer drops leading zeros from the entry ("3f9011e358").
+PTR_RE = re.compile(r'^([0-9a-f]{1,16})\s+jump table entry\b')
 TABLE_RE = re.compile(r'^jump table entry\b')
 POOL_RE = re.compile(r'^constant pool begin \(num_const = (\d+)\)')
 HEADER_FIELD_RE = re.compile(r'^(name|kind|compiler)\s*=\s*(.*)$')
