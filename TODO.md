@@ -80,7 +80,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [computation a live register already holds](checks.md#computation-a-live-register-already-holds) | 42,573 | 3,450 | 4,915 | 50,938 | 106,004 | all |
 | [call through t0 that pops the return-address stack](checks.md#call-through-t0-that-pops-the-return-address-stack) | 1 | 0 | 48,207 | 48,208 | 0 | all |
 | [instruction compressible to a Zcb form](checks.md#instruction-compressible-to-a-zcb-form) | 706 | 181 | 29,762 | 30,649 | 61,298 | all |
-| [dead register definition](checks.md#dead-register-definition) | 14,151 | 265 | 7,876 | 22,292 | 60,126 | all |
+| [dead register definition](checks.md#dead-register-definition) | 14,151 | 256 | 7,792 | 22,199 | 59,800 | all |
 | [load of a value the register still holds](checks.md#load-of-a-value-the-register-still-holds) | 13,957 | 519 | 5,592 | 20,068 | 50,496 | all |
 | [constant re-materialization](checks.md#constant-re-materialization) | 16,410 | 571 | 1,457 | 18,438 | 36,876 | all |
 | [slli + srli foldable to zext.w](checks.md#slli--srli-foldable-to-zextw) | 2 | 52 | 18,071 | 18,125 | 50,178 | all |
@@ -120,7 +120,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [pushes one stack adjustment would do](checks.md#pushes-one-stack-adjustment-would-do) | 0 | 0 | 12 | 12 | 28 | all |
 | [zero loaded for an equality branch](checks.md#zero-loaded-for-an-equality-branch) | 9 | 0 | 0 | 9 | 24 | all |
 | [slli + srli foldable to andi](checks.md#slli--srli-foldable-to-andi) | 0 | 1 | 0 | 1 | 4 | all |
-| **total** | **584,944** | **197,931** | **3,147,975** | **3,930,850** | **8,913,952** | |
+| **total** | **584,944** | **197,922** | **3,147,891** | **3,930,757** | **8,913,626** | |
 
 Do not read the total row as a result. One row is 76% of it, and that
 row is Go's assembler declining to select RVC at all, which is a
@@ -144,7 +144,7 @@ scans are not rerun per corpus change.
 | 8 | frame-pointer teardown over a static frame | 216,226 | 135,045 | **implemented** |
 | 11 | Zcb-compressible 4-byte encodings | 30,649 | 386,257 | **implemented** |
 | 16+20 | a computation a live register already holds | 50,938 | 39,274 | **implemented** |
-| 5 | dead register definitions | 22,292 | 120,647 | **implemented** |
+| 5 | dead register definitions | 22,199 | 120,647 | **implemented** |
 | 3 | Zba `zext.w` | 18,125 | 203,831 | **implemented** |
 | 15 | a load into the register that still holds it | 20,068 | - | **implemented** |
 | 2 | Zba shift-add | 13,418 | 180,591 | **implemented** |

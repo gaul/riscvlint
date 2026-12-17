@@ -2902,6 +2902,31 @@ static void test_cchain(csh handle)
 
 // An address computed for one indexed load, which Zilx does in one
 // instruction. The encodings are clang's for rv64gc.
+// An ecall reads its arguments from registers no field names, so a
+// walk across one cannot call them dead. rt_sigreturn never returns and
+// the next function redefines a7.
+static void test_dead_def_ecall(csh handle)
+{
+    static const uint8_t sys[] = {
+        0x93, 0x08, 0xb0, 0x08,     // li a7,139
+        0x73, 0x00, 0x00, 0x00,     // ecall
+        0x93, 0x08, 0x10, 0x07,     // li a7,113
+        0x82, 0x80,                 // c.ret
+    };
+    CHECK(run_window(handle, check_dead_def, sys, sizeof sys, 0x1000,
+                     NULL) == 0);
+    static const uint8_t nop[] = {
+        0x93, 0x08, 0xb0, 0x08,     // li a7,139
+        0x13, 0x00, 0x00, 0x00,     // nop
+        0x93, 0x08, 0x10, 0x07,     // li a7,113
+        0x82, 0x80,                 // c.ret
+    };
+    riscvlint_finding f;
+    CHECK(run_window(handle, check_dead_def, nop, sizeof nop, 0x1000,
+                     &f) == 1);
+    CHECK(f.address == 0x1000);
+}
+
 static void test_indexed_load(csh handle)
 {
     riscvlint_finding f;
@@ -7921,6 +7946,7 @@ int main(void)
     test_cchain(handle);
     test_swar_popcount(handle);
     test_indexed_load(handle);
+    test_dead_def_ecall(handle);
     test_scaled_indexed_load(handle);
     test_zext_indexed_load(handle);
     test_sweep();

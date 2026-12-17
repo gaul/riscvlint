@@ -1317,7 +1317,7 @@ typedef struct {
     // What riscvlint_liveness needs from it, worked out the first time
     // a walk reaches it.
     bool walked;                // the four below are filled in
-    uint8_t kind;               // LIVE_CALL, LIVE_RET, LIVE_UNCOND
+    uint8_t kind;               // LIVE_CALL, LIVE_RET, LIVE_UNCOND, ...
     uint64_t reads, writes;     // bit n for register n, bit 32 for any other
     uint64_t target;            // relative_target(), 0 for none
     cs_insn insn;               // all of it but the detail pointer
@@ -2063,7 +2063,7 @@ static uint64_t relative_target(const cs_insn *insn)
     return 0;
 }
 
-enum { LIVE_CALL = 1, LIVE_RET = 2, LIVE_UNCOND = 4 };
+enum { LIVE_CALL = 1, LIVE_RET = 2, LIVE_UNCOND = 4, LIVE_OPAQUE = 8 };
 
 // The instruction at `a`, which lies inside the section or at its end,
 // with the fields the walk reads filled in. NULL where fewer than two
@@ -2099,6 +2099,11 @@ static const rvl_dec *live_decode(riscvlint_state *state, uint64_t a)
     if (!strcmp(m, "j") || !strcmp(m, "jr") || !strcmp(m, "mret") ||
         !strcmp(m, "sret"))
         d->kind |= LIVE_UNCOND;
+    // capstone has these read nothing, but ecall's arguments are
+    // registers no field names and a debugger may read any of them.
+    if (!strcmp(m, "ecall") || !strcmp(m, "ebreak") ||
+        !strcmp(m, "c.ebreak"))
+        d->kind |= LIVE_OPAQUE;
     d->target = relative_target(in);
     d->walked = true;
     return d;
@@ -2163,6 +2168,7 @@ int riscvlint_liveness(riscvlint_state *state, uint64_t addr, unsigned rd)
             if (live_names(in->reads, rd)) return RISCVLINT_LIVE_READ;
             if (live_names(in->writes, rd)) break;  // redefined before any read
 
+            if (in->kind & LIVE_OPAQUE) return RISCVLINT_LIVE_UNKNOWN;
             if (in->kind & LIVE_CALL) {
                 // No shortcut here for the caller-saved temporaries.
                 // That a callee cannot read t0-t6 is a property of the C

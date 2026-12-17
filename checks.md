@@ -1685,12 +1685,13 @@ liveness walk over every path leaving the definition and reports only
 what that proves dead. The commonest shape is a frame pointer
 established and never used.
 
-Population: 22,292 sites -- C++ 14,151, Go 7,876, Rust 265 -- and the
+Population: 22,199 sites -- C++ 14,151, Go 7,792, Rust 256 -- and the
 first check here that fires meaningfully on C++, where libxul's 5,443
 and libQt6Core's 5,203 nearly tie. The walk makes no ABI assumptions:
 what a call may read and what a return exposes both differ between the
 C and Go conventions, and riscvlint cannot tell which it is looking at,
-so both answer "unknown" rather than guessing.
+so both answer "unknown" rather than guessing. An `ecall` or `ebreak`
+answers the same: its arguments are registers no field names.
 
 ## copy its only reader could do without
 
