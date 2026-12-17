@@ -87,11 +87,15 @@ typedef struct {
     int64_t  r_addend;
 } Elf64_Rela;
 
-#define R_RISCV_CALL     18
-#define R_RISCV_CALL_PLT 19
-#define R_RISCV_ADD16    34
-#define R_RISCV_ADD32    35
-#define R_RISCV_SUB16    38
+#define R_RISCV_BRANCH     16
+#define R_RISCV_JAL        17
+#define R_RISCV_CALL       18
+#define R_RISCV_CALL_PLT   19
+#define R_RISCV_ADD16      34
+#define R_RISCV_ADD32      35
+#define R_RISCV_SUB16      38
+#define R_RISCV_RVC_BRANCH 44
+#define R_RISCV_RVC_JUMP   45
 
 // ---- Tag_RISCV_arch ----
 //
@@ -1422,12 +1426,105 @@ static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
     }
 }
 
+// A branch's immediate, rewritten to `off`. False where the word is not
+// the form the relocation names or `off` does not fit it.
+static bool set_branch_offset(uint8_t *at, size_t room, uint32_t type,
+                              int64_t off)
+{
+    uint32_t w = 0, i = (uint32_t)off;
+    if (off & 1) return false;
+    if (type == R_RISCV_BRANCH || type == R_RISCV_JAL) {
+        if (room < 4) return false;
+        memcpy(&w, at, 4);
+    } else {
+        if (room < 2) return false;
+        memcpy(&w, at, 2);
+    }
+    switch (type) {
+    case R_RISCV_BRANCH:
+        if ((w & 0x7f) != 0x63 || off < -4096 || off > 4094) return false;
+        w = (w & 0x01fff07f) | (i >> 12 & 1) << 31 | (i >> 5 & 0x3f) << 25 |
+            (i >> 1 & 0xf) << 8 | (i >> 11 & 1) << 7;
+        break;
+    case R_RISCV_JAL:
+        if ((w & 0x7f) != 0x6f || off < -(1 << 20) || off >= 1 << 20)
+            return false;
+        w = (w & 0xfff) | (i >> 20 & 1) << 31 | (i >> 1 & 0x3ff) << 21 |
+            (i >> 11 & 1) << 20 | (i >> 12 & 0xff) << 12;
+        break;
+    case R_RISCV_RVC_BRANCH:    // c.beqz, c.bnez
+        if ((w & 0xc003) != 0xc001 || off < -256 || off > 254) return false;
+        w = (w & 0xe383) | (i >> 8 & 1) << 12 | (i >> 3 & 3) << 10 |
+            (i >> 6 & 3) << 5 | (i >> 1 & 3) << 3 | (i >> 5 & 1) << 2;
+        break;
+    case R_RISCV_RVC_JUMP:      // c.j, c.jal
+        if ((w & 0x6003) != 0x2001 || off < -2048 || off > 2046)
+            return false;
+        w = (w & 0xe003) | (i >> 11 & 1) << 12 | (i >> 4 & 1) << 11 |
+            (i >> 8 & 3) << 9 | (i >> 10 & 1) << 8 | (i >> 6 & 1) << 7 |
+            (i >> 7 & 1) << 6 | (i >> 1 & 7) << 3 | (i >> 5 & 1) << 2;
+        break;
+    default:
+        return false;
+    }
+    memcpy(at, &w, type == R_RISCV_BRANCH || type == R_RISCV_JAL ? 4 : 2);
+    return true;
+}
+
+// Section `self` of a relocatable object with its local branches
+// resolved. Under relaxation the assembler leaves every branch to a
+// label as a zero offset and a relocation, so each reads as a branch to
+// itself and the code has no loops. A label in the same section is
+// known up to relaxation, which only moves it closer; written into a
+// copy, the branch reaches the instruction it names. NULL where there is
+// nothing to resolve or no memory, and the file's bytes stand.
+static uint8_t *resolve_branches(const uint8_t *base, size_t map_len,
+                                 const Elf64_Ehdr *eh, const Elf64_Shdr *sh,
+                                 unsigned self)
+{
+    const Elf64_Shdr *cs = &sh[self];
+    uint8_t *copy = NULL;
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        const Elf64_Shdr *rs = &sh[i];
+        if (rs->sh_type != SHT_RELA || rs->sh_info != self ||
+            rs->sh_link >= eh->e_shnum ||
+            rs->sh_entsize != sizeof(Elf64_Rela))
+            continue;
+        const Elf64_Shdr *ys = &sh[rs->sh_link];
+        if (rs->sh_offset > map_len || rs->sh_size > map_len - rs->sh_offset ||
+            ys->sh_offset > map_len || ys->sh_size > map_len - ys->sh_offset ||
+            ys->sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        const Elf64_Rela *r = (const Elf64_Rela *)(base + rs->sh_offset);
+        const Elf64_Sym *y = (const Elf64_Sym *)(base + ys->sh_offset);
+        size_t n = rs->sh_size / sizeof *r, ny = ys->sh_size / sizeof *y;
+        for (size_t j = 0; j < n; j++) {
+            uint32_t type = (uint32_t)r[j].r_info;
+            uint64_t sym = r[j].r_info >> 32, at = r[j].r_offset;
+            if (type != R_RISCV_BRANCH && type != R_RISCV_JAL &&
+                type != R_RISCV_RVC_BRANCH && type != R_RISCV_RVC_JUMP)
+                continue;
+            if (sym >= ny || y[sym].st_shndx != self || at >= cs->sh_size)
+                continue;
+            if (!copy) {
+                copy = malloc(cs->sh_size);
+                if (!copy) return NULL;
+                memcpy(copy, base + cs->sh_offset, cs->sh_size);
+            }
+            int64_t off = (int64_t)(y[sym].st_value + (uint64_t)r[j].r_addend -
+                                    at);
+            set_branch_offset(copy + at, cs->sh_size - at, type, off);
+        }
+    }
+    return copy;
+}
+
 // `set` says the state already holds this section, set for -c and
 // read since only by the chain scan, which changes nothing the checks
 // read; setting it again would decode the section a second time.
 static void scan_section(csh handle, riscvlint_state *state,
                          const uint8_t *code, size_t size, uint64_t vaddr,
-                         const uint8_t *base, size_t map_len,
+                         unsigned self, const uint8_t *base, size_t map_len,
                          const Elf64_Ehdr *eh, const sym_index *syms,
                          bool set, const char *name)
 {
@@ -1438,12 +1535,7 @@ static void scan_section(csh handle, riscvlint_state *state,
     // Relocations against this section make its call immediates
     // placeholders; collect them so the checks can skip those sites.
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
-    unsigned self = eh->e_shnum;
-    // An empty .text shares its offset with the section after it.
-    for (unsigned i = 0; i < eh->e_shnum; i++)
-        if (sh[i].sh_offset == (uint64_t)(code - base) &&
-            sh[i].sh_size == size) { self = i; break; }
-    for (unsigned i = 0; i < eh->e_shnum && self < eh->e_shnum; i++) {
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
         if (sh[i].sh_type != SHT_RELA || sh[i].sh_info != self) continue;
         if (sh[i].sh_entsize == 0 || sh[i].sh_offset > map_len ||
             sh[i].sh_size > map_len - sh[i].sh_offset)
@@ -1464,8 +1556,7 @@ static void scan_section(csh handle, riscvlint_state *state,
         riscvlint_state_set_relocs(state, offs, m);
         free(offs);
     }
-    if (self < eh->e_shnum)
-        mark_patch_sites(state, base, map_len, eh, sh, self);
+    mark_patch_sites(state, base, map_len, eh, sh, self);
 
     report_ctx ctx = { handle, state, syms, name };
     riscvlint_scan(state, handle, code, size, vaddr,
@@ -1667,6 +1758,9 @@ static int scan_file(csh handle, const char *path)
             if (sh[i].sh_offset > map_len ||
                 sh[i].sh_size > map_len - sh[i].sh_offset)
                 continue;
+            uint8_t *copy = eh->e_type == ET_REL
+                ? resolve_branches(base, map_len, eh, sh, i) : NULL;
+            const uint8_t *code = copy ? copy : base + sh[i].sh_offset;
             bool set = false;
             if (cchain || fusion) {
                 // Both scans want the side-entry map to know where a
@@ -1675,31 +1769,28 @@ static int scan_file(csh handle, const char *path)
                 // are read as one -- stated in the report rather than
                 // silently absorbed.
                 set = state &&
-                      riscvlint_state_set_section(state, handle,
-                                                  base + sh[i].sh_offset,
+                      riscvlint_state_set_section(state, handle, code,
                                                   sh[i].sh_size,
                                                   sh[i].sh_addr);
             }
             if (cchain)
                 riscvlint_cchain_scan(cchain, handle, set ? state : NULL,
-                                      base + sh[i].sh_offset,
-                                      sh[i].sh_size, sh[i].sh_addr);
+                                      code, sh[i].sh_size, sh[i].sh_addr);
             if (fusion)
                 riscvlint_fusion_scan(fusion, handle, set ? state : NULL,
-                                      base + sh[i].sh_offset,
-                                      sh[i].sh_size, sh[i].sh_addr);
+                                      code, sh[i].sh_size, sh[i].sh_addr);
             if (census)
-                riscvlint_census_scan(census, handle, base + sh[i].sh_offset,
+                riscvlint_census_scan(census, handle, code,
                                       sh[i].sh_size, sh[i].sh_addr);
             if (regs)
-                riscvlint_regs_scan(regs, handle, base + sh[i].sh_offset,
+                riscvlint_regs_scan(regs, handle, code,
                                     sh[i].sh_size, sh[i].sh_addr);
             if (!census && !regs && !fusion)
-                scan_section(handle, state, base + sh[i].sh_offset,
-                             sh[i].sh_size, sh[i].sh_addr, base, map_len, eh,
-                             &syms, set,
+                scan_section(handle, state, code, sh[i].sh_size,
+                             sh[i].sh_addr, i, base, map_len, eh, &syms, set,
                              shstr && sh[i].sh_name < shstr_len
                                  ? shstr + sh[i].sh_name : NULL);
+            free(copy);
         }
         if (json_mode && !census && !fusion) {
             // The totals close the document because the scan only knows
