@@ -46,4 +46,4 @@ Optimization opportunities by type:
        4  conditional branch over an unconditional jump
        4  instruction compressible to a base C form
 
-13 optimization opportunities in 3392 instructions
+13 optimization opportunities in 44 instructions

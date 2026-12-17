@@ -1,0 +1,7 @@
+instruction compressible to a base C form at offset: 0x6: -> c.addi (4 -> 2 bytes) (1 instructions)
+  addi a0, a0, 1
+
+Optimization opportunities by type:
+       1  instruction compressible to a base C form
+
+1 optimization opportunities in 3 instructions

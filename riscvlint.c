@@ -1339,6 +1339,7 @@ struct riscvlint_state {
     uint64_t vaddr;
     uint8_t *targets;   // one bit per 2-byte unit
     uint8_t *relocs;    // one bit per 2-byte unit
+    uint8_t *data;      // one bit per 2-byte unit; NULL if none
     // For check_cross_jump: where an instruction starts, so that a walk
     // can go backwards through a variable-length encoding; the targets
     // something other than an unconditional jump reaches -- a branch, a
@@ -1474,6 +1475,7 @@ void riscvlint_state_destroy(riscvlint_state *state)
     free(state->dec);
     free(state->targets);
     free(state->relocs);
+    free(state->data);
     free(state->starts);
     free(state->nonjump);
     free(state->preds);
@@ -1542,6 +1544,11 @@ static void dec_fill(riscvlint_state *state, rvl_dec *d, uint64_t a,
     d->addr = a;
     d->gen = state->dec_gen;
     d->walked = false;
+    if (bit_test(state->data, (size_t)(a - state->vaddr) / 2)) {
+        d->ok = false;
+        d->len = 2;
+        return;
+    }
     d->ok = cs_disasm_iter(state->handle, &p, &remain, &next, into);
     d->len = (uint8_t)(next - a);
     if (!d->ok) return;
@@ -1586,12 +1593,23 @@ bool riscvlint_state_set_section(riscvlint_state *state, csh handle,
                                  const uint8_t *code, size_t size,
                                  uint64_t vaddr)
 {
+    return riscvlint_state_set_section_data(state, handle, code, size, vaddr,
+                                            NULL, 0);
+}
+
+bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
+                                      const uint8_t *code, size_t size,
+                                      uint64_t vaddr, const uint64_t *ranges,
+                                      size_t count)
+{
     free(state->targets);
     free(state->relocs);
+    free(state->data);
     free(state->starts);
     free(state->nonjump);
     state->targets = NULL;
     state->relocs = NULL;
+    state->data = NULL;
     state->starts = NULL;
     state->nonjump = NULL;
     state->npreds = 0;
@@ -1619,6 +1637,14 @@ bool riscvlint_state_set_section(riscvlint_state *state, csh handle,
     if (!state->targets || !state->relocs || !state->starts ||
         !state->nonjump)
         return false;
+    if (count) {
+        state->data = calloc(nbytes, 1);
+        if (!state->data) return false;
+    }
+    for (size_t k = 0; k < count; k++)
+        for (uint64_t o = ranges[2 * k] & ~(uint64_t)1;
+             o < ranges[2 * k + 1] && o < size; o += 2)
+            bit_set(state->data, (size_t)o / 2);
 
     // Side-entry map. Capstone is fine for this: it only has to spot
     // relative transfers and hand back the absolute target, which it
@@ -1642,6 +1668,8 @@ bool riscvlint_state_set_section(riscvlint_state *state, csh handle,
         bool ok;
         if (keep) {
             ok = dec_insn(state, addr, insn, &next);
+        } else if (bit_test(state->data, (size_t)(addr - vaddr) / 2)) {
+            ok = false;
         } else {
             const uint8_t *p = code + (addr - vaddr);
             size_t remain = size - (size_t)(addr - vaddr);
@@ -9247,8 +9275,10 @@ size_t riscvlint_scan(riscvlint_state *state, csh handle,
             // Resynchronising past a halfword we could not read means we
             // do not know what it did to memory.
             riscvlint_state_drop_window(state);
+            if (skipped && !(cached && bit_test(state->data,
+                                                (size_t)(addr - vaddr) / 2)))
+                *skipped += 2;
             addr += 2;
-            if (skipped) *skipped += 2;
             continue;
         }
         addr = next;

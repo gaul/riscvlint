@@ -1,7 +1,7 @@
 // Integration fixture for check_no_effect: instructions that change
 // nothing and are not `nop`. The first block is every four-byte form the
 // check knows, the second the things that look like one and are not,
-// the third the compressed spellings, written as raw halfwords because
+// the third the compressed spellings, written as raw halfwords with .insn because
 // an assembler will not spell a hint for you.
 
     .option norvc
@@ -38,11 +38,14 @@ _start:
     // Compressed: c.mv a0,a0; c.addi a1,0; c.andi a0,-1; c.li zero,5;
     // c.slli a0,0 are reported; c.nop and c.add zero,t0 (ntl.all) are
     // not.
-    .2byte  0x852a
-    .2byte  0x0581
-    .2byte  0x997d
-    .2byte  0x4015
-    .2byte  0x0502
-    .2byte  0x0001
-    .2byte  0x9016
+    .option push
+    .option rvc
+    .insn   0x852a
+    .insn   0x0581
+    .insn   0x997d
+    .insn   0x4015
+    .insn   0x0502
+    .insn   0x0001
+    .insn   0x9016
+    .option pop
     ret

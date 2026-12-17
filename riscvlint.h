@@ -282,6 +282,15 @@ bool riscvlint_state_set_section(riscvlint_state *state, csh handle,
                                  const uint8_t *code, size_t size,
                                  uint64_t vaddr);
 
+// As riscvlint_state_set_section, with the section offsets in each
+// [ranges[2k], ranges[2k + 1]) held to be data, as an assembler's `$d`
+// mapping symbol marks them. Nothing is decoded there, so no check reads
+// it, and the scan does not count it as skipped.
+bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
+                                      const uint8_t *code, size_t size,
+                                      uint64_t vaddr, const uint64_t *ranges,
+                                      size_t count);
+
 // Marks the section offsets that carry a relocation. In an unlinked
 // object the immediates of a call sequence are zero placeholders, so a
 // range test on them measures nothing; the check skips any instruction

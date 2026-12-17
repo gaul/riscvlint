@@ -950,6 +950,120 @@ static const char *go_symbolize(const go_functab *g, uint64_t addr,
     return name;
 }
 
+// ---- mapping symbols ----
+
+// A `$d` or `$x` mapping symbol: where data or code starts in an
+// executable section, as an offset into it.
+typedef struct {
+    unsigned shndx;
+    uint64_t off;
+    bool data;
+} map_sym;
+
+static int cmp_map_sym(const void *a, const void *b)
+{
+    const map_sym *x = a, *y = b;
+    if (x->shndx != y->shndx) return x->shndx < y->shndx ? -1 : 1;
+    if (x->off != y->off) return x->off < y->off ? -1 : 1;
+    return y->data - x->data;   // at a tie, code wins
+}
+
+// The file's mapping symbols sorted by section and offset, read once
+// rather than per section: a relocatable object can have thousands of
+// sections. NULL, with *n 0, when no section has a `$d`.
+static map_sym *map_syms_read(const uint8_t *base, size_t map_len,
+                              const Elf64_Ehdr *eh, size_t *n)
+{
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    map_sym *m = NULL;
+    size_t cap = 0;
+    bool any_data = false;
+    *n = 0;
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= eh->e_shnum ||
+            sh[i].sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        const Elf64_Shdr *str = &sh[sh[i].sh_link];
+        if (sh[i].sh_offset > map_len ||
+            sh[i].sh_size > map_len - sh[i].sh_offset ||
+            str->sh_offset > map_len || str->sh_size > map_len - str->sh_offset)
+            continue;
+        const Elf64_Sym *y = (const Elf64_Sym *)(base + sh[i].sh_offset);
+        const char *names = (const char *)(base + str->sh_offset);
+        size_t ny = sh[i].sh_size / sizeof *y;
+        for (size_t j = 0; j < ny; j++) {
+            unsigned k = y[j].st_shndx;
+            if (k >= eh->e_shnum || !(sh[k].sh_flags & SHF_EXECINSTR) ||
+                y[j].st_name >= str->sh_size ||
+                str->sh_size - y[j].st_name < 3)
+                continue;
+            const char *nm = names + y[j].st_name;
+            bool data = nm[0] == '$' && nm[1] == 'd' &&
+                        (nm[2] == '\0' || nm[2] == '.');
+            if (!data && !(nm[0] == '$' && nm[1] == 'x')) continue;
+            if (y[j].st_value < sh[k].sh_addr ||
+                y[j].st_value - sh[k].sh_addr >= sh[k].sh_size)
+                continue;
+            if (*n == cap) {
+                size_t grown = cap ? 2 * cap : 256;
+                map_sym *g = realloc(m, grown * sizeof *g);
+                if (!g) break;
+                m = g;
+                cap = grown;
+            }
+            m[*n].shndx = k;
+            m[*n].off = y[j].st_value - sh[k].sh_addr;
+            m[*n].data = data;
+            any_data |= data;
+            (*n)++;
+        }
+    }
+    if (!any_data) {
+        free(m);
+        *n = 0;
+        return NULL;
+    }
+    qsort(m, *n, sizeof *m, cmp_map_sym);
+    return m;
+}
+
+// Section `self`'s data as offset pairs for
+// riscvlint_state_set_section_data: each `$d` up to the next `$x` or
+// the end. Code until the first symbol. Returns the pair count.
+static size_t data_ranges(const map_sym *m, size_t n, unsigned self,
+                          uint64_t size, uint64_t **out)
+{
+    *out = NULL;
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (m[mid].shndx < self) lo = mid + 1;
+        else hi = mid;
+    }
+    size_t count = 0;
+    uint64_t start = 0;
+    bool in_data = false;
+    for (size_t i = lo; i <= n; i++) {
+        bool end = i == n || m[i].shndx != self;
+        if (!end && m[i].data == in_data) continue;
+        if (in_data) {
+            uint64_t stop = end ? size : m[i].off;
+            if (stop > start) {
+                uint64_t *g = realloc(*out, 2 * (count + 1) * sizeof *g);
+                if (!g) break;
+                *out = g;
+                (*out)[2 * count] = start;
+                (*out)[2 * count + 1] = stop;
+                count++;
+            }
+        }
+        if (end) break;
+        in_data = m[i].data;
+        start = m[i].off;
+    }
+    return count;
+}
+
 // ---- function symbols ----
 
 // A function symbol that can name an address, with the range it covers
@@ -1524,12 +1638,14 @@ static uint8_t *resolve_branches(const uint8_t *base, size_t map_len,
 // read; setting it again would decode the section a second time.
 static void scan_section(csh handle, riscvlint_state *state,
                          const uint8_t *code, size_t size, uint64_t vaddr,
-                         unsigned self, const uint8_t *base, size_t map_len,
+                         const uint64_t *data, size_t ndata, unsigned self,
+                         const uint8_t *base, size_t map_len,
                          const Elf64_Ehdr *eh, const sym_index *syms,
                          bool set, const char *name)
 {
     if (!set &&
-        !riscvlint_state_set_section(state, handle, code, size, vaddr))
+        !riscvlint_state_set_section_data(state, handle, code, size, vaddr,
+                                          data, ndata))
         return;
 
     // Relocations against this section make its call immediates
@@ -1751,6 +1867,8 @@ static int scan_file(csh handle, const char *path)
                 shstr_len = s->sh_size;
             }
         }
+        size_t nmsyms;
+        map_sym *msyms = map_syms_read(base, map_len, eh, &nmsyms);
         for (unsigned i = 0; i < eh->e_shnum; i++) {
             if ((sh[i].sh_flags & SHF_EXECINSTR) == 0 ||
                 sh[i].sh_type != SHT_PROGBITS || sh[i].sh_size == 0)
@@ -1761,6 +1879,9 @@ static int scan_file(csh handle, const char *path)
             uint8_t *copy = eh->e_type == ET_REL
                 ? resolve_branches(base, map_len, eh, sh, i) : NULL;
             const uint8_t *code = copy ? copy : base + sh[i].sh_offset;
+            uint64_t *data;
+            size_t ndata = data_ranges(msyms, nmsyms, i, sh[i].sh_size,
+                                       &data);
             bool set = false;
             if (cchain || fusion) {
                 // Both scans want the side-entry map to know where a
@@ -1769,9 +1890,10 @@ static int scan_file(csh handle, const char *path)
                 // are read as one -- stated in the report rather than
                 // silently absorbed.
                 set = state &&
-                      riscvlint_state_set_section(state, handle, code,
-                                                  sh[i].sh_size,
-                                                  sh[i].sh_addr);
+                      riscvlint_state_set_section_data(state, handle, code,
+                                                       sh[i].sh_size,
+                                                       sh[i].sh_addr, data,
+                                                       ndata);
             }
             if (cchain)
                 riscvlint_cchain_scan(cchain, handle, set ? state : NULL,
@@ -1787,11 +1909,14 @@ static int scan_file(csh handle, const char *path)
                                     sh[i].sh_size, sh[i].sh_addr);
             if (!census && !regs && !fusion)
                 scan_section(handle, state, code, sh[i].sh_size,
-                             sh[i].sh_addr, i, base, map_len, eh, &syms, set,
+                             sh[i].sh_addr, data, ndata, i, base, map_len, eh,
+                             &syms, set,
                              shstr && sh[i].sh_name < shstr_len
                                  ? shstr + sh[i].sh_name : NULL);
+            free(data);
             free(copy);
         }
+        free(msyms);
         if (json_mode && !census && !fusion) {
             // The totals close the document because the scan only knows
             // them then. They are this file's share, which is why they

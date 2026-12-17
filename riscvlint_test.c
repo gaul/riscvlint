@@ -2905,6 +2905,31 @@ static void test_cchain(csh handle)
 // An ecall reads its arguments from registers no field names, so a
 // walk across one cannot call them dead. rt_sigreturn never returns and
 // the next function redefines a7.
+static void test_data_range(csh handle)
+{
+    static const uint8_t code[] = {
+        0x13, 0x05, 0x15, 0x00,     // addi a0,a0,1, as data
+        0x13, 0x05, 0x15, 0x00,     // addi a0,a0,1
+        0x82, 0x80,                 // c.ret
+    };
+    static const uint64_t data[] = { 0, 4 };
+    riscvlint_state *state = riscvlint_state_create();
+    CHECK(state != NULL);
+    if (!state) return;
+    CHECK(riscvlint_state_set_section_data(state, handle, code, sizeof code,
+                                           0x1000, data, 1));
+    cs_insn *insn = cs_malloc(handle);
+    CHECK(!riscvlint_insn_at(state, 0x1000, insn));
+    CHECK(riscvlint_insn_at(state, 0x1004, insn));
+    cs_free(insn, 1);
+    uint64_t n = 0, skipped = 0;
+    CHECK(riscvlint_scan(state, handle, code, sizeof code, 0x1000, NULL,
+                         NULL, &n, &skipped) == 1);
+    CHECK(n == 2);
+    CHECK(skipped == 0);
+    riscvlint_state_destroy(state);
+}
+
 static void test_dead_def_ecall(csh handle)
 {
     static const uint8_t sys[] = {
@@ -7947,6 +7972,7 @@ int main(void)
     test_swar_popcount(handle);
     test_indexed_load(handle);
     test_dead_def_ecall(handle);
+    test_data_range(handle);
     test_scaled_indexed_load(handle);
     test_zext_indexed_load(handle);
     test_sweep();

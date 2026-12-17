@@ -54,4 +54,4 @@ Optimization opportunities by type:
        1  conditional branch over an unconditional jump
        1  jump pair foldable to j
 
-16 optimization opportunities in 2244 instructions
+16 optimization opportunities in 46 instructions
