@@ -1439,8 +1439,10 @@ static void scan_section(csh handle, riscvlint_state *state,
     // placeholders; collect them so the checks can skip those sites.
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
     unsigned self = eh->e_shnum;
+    // An empty .text shares its offset with the section after it.
     for (unsigned i = 0; i < eh->e_shnum; i++)
-        if (sh[i].sh_offset == (uint64_t)(code - base)) { self = i; break; }
+        if (sh[i].sh_offset == (uint64_t)(code - base) &&
+            sh[i].sh_size == size) { self = i; break; }
     for (unsigned i = 0; i < eh->e_shnum && self < eh->e_shnum; i++) {
         if (sh[i].sh_type != SHT_RELA || sh[i].sh_info != self) continue;
         if (sh[i].sh_entsize == 0 || sh[i].sh_offset > map_len ||
