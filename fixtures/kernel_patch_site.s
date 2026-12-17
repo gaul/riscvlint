@@ -1,9 +1,9 @@
 // Integration fixture for a kernel module's patch sites, laid out as
 // arch/riscv's ALTERNATIVE() and arch_static_branch() lay them out. An
-// .alternative entry names the code the kernel replaces at boot and its
-// length; a __jump_table entry names the nop or j it toggles. Both are
-// kept four bytes wide under `.option norvc` so they can be rewritten,
-// so neither is compressible.
+// .alternative entry names the code the kernel replaces at boot, its
+// replacement and their length; a __jump_table entry names the nop or j
+// it toggles. All are kept four bytes wide under `.option norvc` so they
+// can be rewritten, so none is compressible.
 //
 // `.option norvc` keeps the control's j four bytes too.
 
@@ -28,7 +28,7 @@ _start:
     .popsection
     .pushsection .text.alt, "ax"
 888:
-    nop
+    addi    a0, a0, 1
     nop
 889:
     .popsection

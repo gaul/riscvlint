@@ -1474,12 +1474,24 @@ static uint64_t anchor_of(void *ctx, uint64_t addr)
 
 // ---- scanning ----
 
-// A kernel module's patch sites: the code an .alternative entry replaces
-// at boot, and the nop or j a __jump_table entry toggles. The kernel
-// builds them under `.option norvc` so they can be rewritten, which makes
-// their words as unsettled as a relocated one's. Both entries are 16
-// bytes and open with an R_RISCV_ADD32 of the site; an .alternative
-// entry holds the length it replaces at +10, and a jump label is 4.
+// Marks [at, at + len) in the section at `vaddr` as patched.
+static void mark_span(riscvlint_state *state, uint64_t vaddr, uint64_t size,
+                      uint64_t at, uint64_t len)
+{
+    for (uint64_t k = 0; k < len; k += 2) {
+        uint64_t a = at + k - vaddr;
+        if (at + k >= vaddr && a < size)
+            riscvlint_state_set_relocs(state, &a, 1);
+    }
+}
+
+// The kernel's patch sites: the code an .alternative entry replaces at
+// boot, its replacement, and the nop or j a __jump_table entry toggles.
+// The kernel builds them under `.option norvc` so they can be
+// rewritten, which makes their words as unsettled as a relocated one's.
+// Both entries are 16 bytes. An .alternative entry holds the original
+// at +0 and the replacement at +4, each relative to its own field, and
+// the length of both at +10; a jump label is 4 bytes, at +0.
 static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
                              size_t map_len, const Elf64_Ehdr *eh,
                              const Elf64_Shdr *sh, unsigned self)
@@ -1510,10 +1522,11 @@ static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
         const Elf64_Sym *y = (const Elf64_Sym *)(base + ys->sh_offset);
         size_t n = rs->sh_size / sizeof *r, ny = ys->sh_size / sizeof *y;
         for (size_t j = 0; j < n; j++) {
-            uint64_t o = r[j].r_offset;
+            uint64_t o = r[j].r_offset, e = o - o % 16;
             uint64_t sym = r[j].r_info >> 32;
-            if ((uint32_t)r[j].r_info != R_RISCV_ADD32 || o % 16 ||
-                o > ds->sh_size || ds->sh_size - o < 16 || sym >= ny ||
+            if ((uint32_t)r[j].r_info != R_RISCV_ADD32 ||
+                (o % 16 != 0 && !(alt && o % 16 == 4)) ||
+                e > ds->sh_size || ds->sh_size - e < 16 || sym >= ny ||
                 y[sym].st_shndx != self)
                 continue;
             uint64_t at = y[sym].st_value + (uint64_t)r[j].r_addend;
@@ -1521,23 +1534,123 @@ static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
             if (alt) {
                 // The length is a label difference, which GCC leaves to
                 // an R_RISCV_ADD16 and R_RISCV_SUB16 on the field.
-                memcpy(&len, base + ds->sh_offset + o + 10, sizeof len);
+                memcpy(&len, base + ds->sh_offset + e + 10, sizeof len);
                 uint64_t v = len;
-                for (size_t k = j; k < n && k < j + 8; k++) {
+                for (size_t k = j > 8 ? j - 8 : 0; k < n && k < j + 8; k++) {
                     uint64_t s = r[k].r_info >> 32;
-                    if (r[k].r_offset != o + 10 || s >= ny) continue;
+                    if (r[k].r_offset != e + 10 || s >= ny) continue;
                     uint64_t sv = y[s].st_value + (uint64_t)r[k].r_addend;
                     if ((uint32_t)r[k].r_info == R_RISCV_ADD16) v += sv;
                     if ((uint32_t)r[k].r_info == R_RISCV_SUB16) v -= sv;
                 }
                 len = (uint16_t)v;
             }
-            for (uint64_t k = 0; k < len; k += 2) {
-                uint64_t a = at + k;
-                riscvlint_state_set_relocs(state, &a, 1);
-            }
+            mark_span(state, 0, sh[self].sh_size, at, len);
         }
     }
+}
+
+// A patch site in a linked image, by address.
+typedef struct {
+    uint64_t at;
+    uint16_t len;
+} patch_span;
+
+// The file bytes behind [vaddr, vaddr + n) in a linked image, or NULL.
+static const uint8_t *image_bytes(const uint8_t *base, size_t map_len,
+                                  const Elf64_Ehdr *eh, uint64_t vaddr,
+                                  uint64_t n)
+{
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (!(sh[i].sh_flags & SHF_ALLOC) || sh[i].sh_type != SHT_PROGBITS ||
+            vaddr < sh[i].sh_addr || vaddr - sh[i].sh_addr > sh[i].sh_size ||
+            n > sh[i].sh_size - (vaddr - sh[i].sh_addr) ||
+            sh[i].sh_offset > map_len || sh[i].sh_size > map_len - sh[i].sh_offset)
+            continue;
+        return base + sh[i].sh_offset + (vaddr - sh[i].sh_addr);
+    }
+    return NULL;
+}
+
+// Appends the sites of the 16-byte entries in [lo, hi).
+static void patch_table(const uint8_t *base, size_t map_len,
+                        const Elf64_Ehdr *eh, uint64_t lo, uint64_t hi,
+                        bool alt, patch_span **out, size_t *n)
+{
+    if (hi <= lo) return;
+    const uint8_t *p = image_bytes(base, map_len, eh, lo, hi - lo);
+    if (!p) return;
+    size_t count = (hi - lo) / 16;
+    patch_span *g = realloc(*out, (*n + 2 * count) * sizeof *g);
+    if (!g) return;
+    *out = g;
+    for (size_t k = 0; k < count; k++) {
+        int32_t old, rep;
+        uint16_t len = 4;
+        memcpy(&old, p + 16 * k, 4);
+        memcpy(&rep, p + 16 * k + 4, 4);
+        if (alt) memcpy(&len, p + 16 * k + 10, 2);
+        uint64_t e = lo + 16 * k;
+        g[(*n)++] = (patch_span){ e + (uint64_t)(int64_t)old, len };
+        if (alt)
+            g[(*n)++] = (patch_span){ e + 4 + (uint64_t)(int64_t)rep, len };
+    }
+}
+
+// A linked kernel's patch sites, as mark_patch_sites reads them from a
+// module's relocations. vmlinux keeps .alternative as a section but
+// links __jump_table into .data..ro_after_init, between
+// __start___jump_table and __stop___jump_table.
+static patch_span *linked_patch_sites(const uint8_t *base, size_t map_len,
+                                      const Elf64_Ehdr *eh, size_t *n)
+{
+    *n = 0;
+    if (eh->e_type == ET_REL || eh->e_shstrndx >= eh->e_shnum) return NULL;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    const Elf64_Shdr *ss = &sh[eh->e_shstrndx];
+    if (ss->sh_offset > map_len || ss->sh_size > map_len - ss->sh_offset ||
+        ss->sh_size == 0 || base[ss->sh_offset + ss->sh_size - 1] != '\0')
+        return NULL;
+    const char *shstr = (const char *)(base + ss->sh_offset);
+    patch_span *out = NULL;
+    bool jump_section = false;
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_name >= ss->sh_size) continue;
+        const char *nm = shstr + sh[i].sh_name;
+        bool alt = strcmp(nm, ".alternative") == 0;
+        if (!alt && strcmp(nm, "__jump_table") != 0) continue;
+        jump_section |= !alt;
+        patch_table(base, map_len, eh, sh[i].sh_addr,
+                    sh[i].sh_addr + sh[i].sh_size, alt, &out, n);
+    }
+    if (jump_section) return out;
+    uint64_t start = 0, stop = 0;
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_SYMTAB || sh[i].sh_link >= eh->e_shnum ||
+            sh[i].sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        const Elf64_Shdr *str = &sh[sh[i].sh_link];
+        if (sh[i].sh_offset > map_len ||
+            sh[i].sh_size > map_len - sh[i].sh_offset ||
+            str->sh_offset > map_len || str->sh_size > map_len - str->sh_offset)
+            continue;
+        const Elf64_Sym *y = (const Elf64_Sym *)(base + sh[i].sh_offset);
+        const char *names = (const char *)(base + str->sh_offset);
+        for (size_t j = 0; j < sh[i].sh_size / sizeof *y; j++) {
+            static const char s1[] = "__start___jump_table";
+            static const char s2[] = "__stop___jump_table";
+            if (y[j].st_name >= str->sh_size) continue;
+            const char *nm = names + y[j].st_name;
+            size_t room = str->sh_size - y[j].st_name;
+            if (room >= sizeof s1 && !memcmp(nm, s1, sizeof s1))
+                start = y[j].st_value;
+            if (room >= sizeof s2 && !memcmp(nm, s2, sizeof s2))
+                stop = y[j].st_value;
+        }
+    }
+    patch_table(base, map_len, eh, start, stop, false, &out, n);
+    return out;
 }
 
 // A branch's immediate, rewritten to `off`. False where the word is not
@@ -1638,7 +1751,8 @@ static uint8_t *resolve_branches(const uint8_t *base, size_t map_len,
 // read; setting it again would decode the section a second time.
 static void scan_section(csh handle, riscvlint_state *state,
                          const uint8_t *code, size_t size, uint64_t vaddr,
-                         const uint64_t *data, size_t ndata, unsigned self,
+                         const uint64_t *data, size_t ndata,
+                         const patch_span *spans, size_t nspans, unsigned self,
                          const uint8_t *base, size_t map_len,
                          const Elf64_Ehdr *eh, const sym_index *syms,
                          bool set, const char *name)
@@ -1673,6 +1787,8 @@ static void scan_section(csh handle, riscvlint_state *state,
         free(offs);
     }
     mark_patch_sites(state, base, map_len, eh, sh, self);
+    for (size_t k = 0; k < nspans; k++)
+        mark_span(state, vaddr, size, spans[k].at, spans[k].len);
 
     report_ctx ctx = { handle, state, syms, name };
     riscvlint_scan(state, handle, code, size, vaddr,
@@ -1869,6 +1985,8 @@ static int scan_file(csh handle, const char *path)
         }
         size_t nmsyms;
         map_sym *msyms = map_syms_read(base, map_len, eh, &nmsyms);
+        size_t nspans;
+        patch_span *spans = linked_patch_sites(base, map_len, eh, &nspans);
         for (unsigned i = 0; i < eh->e_shnum; i++) {
             if ((sh[i].sh_flags & SHF_EXECINSTR) == 0 ||
                 sh[i].sh_type != SHT_PROGBITS || sh[i].sh_size == 0)
@@ -1909,14 +2027,15 @@ static int scan_file(csh handle, const char *path)
                                     sh[i].sh_size, sh[i].sh_addr);
             if (!census && !regs && !fusion)
                 scan_section(handle, state, code, sh[i].sh_size,
-                             sh[i].sh_addr, data, ndata, i, base, map_len, eh,
-                             &syms, set,
+                             sh[i].sh_addr, data, ndata, spans, nspans, i,
+                             base, map_len, eh, &syms, set,
                              shstr && sh[i].sh_name < shstr_len
                                  ? shstr + sh[i].sh_name : NULL);
             free(data);
             free(copy);
         }
         free(msyms);
+        free(spans);
         if (json_mode && !census && !fusion) {
             // The totals close the document because the scan only knows
             // them then. They are this file's share, which is why they
