@@ -65,3 +65,27 @@ _start:
     j       3f
 3:
     ret
+
+    // 5) Not reported: the li of a0, which the label's target reads. The
+    //    nop may become a j there, so a0 is live past it.
+    .option push
+    .option rvc
+    li      a0, 1
+    addi    a1, a1, 1
+    .option pop
+5:
+    nop
+    .option push
+    .option rvc
+    .pushsection __jump_table, "aw"
+    .p2align 3
+    .4byte  5b - .
+    .4byte  6f - .
+    .8byte  0
+    .popsection
+    li      a0, 2
+    ret
+6:
+    mv      a1, a0
+    ret
+    .option pop

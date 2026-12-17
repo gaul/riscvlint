@@ -1340,6 +1340,13 @@ struct riscvlint_state {
     uint8_t *targets;   // one bit per 2-byte unit
     uint8_t *relocs;    // one bit per 2-byte unit
     uint8_t *data;      // one bit per 2-byte unit; NULL if none
+    // riscvlint_state_set_edges: the sites, one bit per 2-byte unit,
+    // and the edges sorted by site. `edges_lost` says one could not be
+    // kept, so a walk reaching a site cannot know where it goes.
+    uint8_t *toggles;
+    struct rvl_edge { uint64_t site, target; } *edges;
+    size_t nedges;
+    bool edges_lost;
     // For check_cross_jump: where an instruction starts, so that a walk
     // can go backwards through a variable-length encoding; the targets
     // something other than an unconditional jump reaches -- a branch, a
@@ -1476,6 +1483,8 @@ void riscvlint_state_destroy(riscvlint_state *state)
     free(state->targets);
     free(state->relocs);
     free(state->data);
+    free(state->toggles);
+    free(state->edges);
     free(state->starts);
     free(state->nonjump);
     free(state->preds);
@@ -1605,11 +1614,15 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
     free(state->targets);
     free(state->relocs);
     free(state->data);
+    free(state->toggles);
     free(state->starts);
     free(state->nonjump);
     state->targets = NULL;
     state->relocs = NULL;
     state->data = NULL;
+    state->toggles = NULL;
+    state->nedges = 0;
+    state->edges_lost = false;
     state->starts = NULL;
     state->nonjump = NULL;
     state->npreds = 0;
@@ -1634,8 +1647,9 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
     state->relocs = calloc(nbytes, 1);
     state->starts = calloc(nbytes, 1);
     state->nonjump = calloc(nbytes, 1);
+    state->toggles = calloc(nbytes, 1);
     if (!state->targets || !state->relocs || !state->starts ||
-        !state->nonjump)
+        !state->nonjump || !state->toggles)
         return false;
     if (count) {
         state->data = calloc(nbytes, 1);
@@ -1772,6 +1786,42 @@ void riscvlint_state_set_relocs(riscvlint_state *state,
     for (size_t i = 0; i < count; i++)
         if (offsets[i] < state->size)
             bit_set(state->relocs, (size_t)offsets[i] / 2);
+}
+
+static int edge_cmp(const void *a, const void *b)
+{
+    const struct rvl_edge *x = a, *y = b;
+    if (x->site != y->site) return x->site < y->site ? -1 : 1;
+    return x->target < y->target ? -1 : x->target > y->target;
+}
+
+void riscvlint_state_set_edges(riscvlint_state *state,
+                               const uint64_t *pairs, size_t count)
+{
+    if (!state->toggles) return;
+    size_t had = state->nedges;
+    struct rvl_edge *g = NULL;
+    if (count)
+        g = realloc(state->edges, (had + count) * sizeof *g);
+    if (g) state->edges = g;
+    else if (count) state->edges_lost = true;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t site = pairs[2 * i], target = pairs[2 * i + 1];
+        if (site < state->vaddr || site - state->vaddr >= state->size)
+            continue;
+        bit_set(state->toggles, (size_t)(site - state->vaddr) / 2);
+        if (target >= state->vaddr && target - state->vaddr < state->size) {
+            bit_set(state->targets, (size_t)(target - state->vaddr) / 2);
+            bit_set(state->nonjump, (size_t)(target - state->vaddr) / 2);
+        }
+        if (g) {
+            g[state->nedges].site = site;
+            g[state->nedges].target = target;
+            state->nedges++;
+        }
+    }
+    if (state->nedges > had)
+        qsort(state->edges, state->nedges, sizeof *state->edges, edge_cmp);
 }
 
 void riscvlint_state_set_extensions(riscvlint_state *state, unsigned exts)
@@ -2218,6 +2268,29 @@ int riscvlint_liveness(riscvlint_state *state, uint64_t addr, unsigned rd)
                 return RISCVLINT_LIVE_UNKNOWN;
             }
             uint64_t t = in->target;
+            if (bit_test(state->toggles, (size_t)(a - state->vaddr) / 2)) {
+                // A jump label, a nop or a j as the kernel sets it:
+                // both ways, whichever the file holds.
+                if (state->edges_lost) return RISCVLINT_LIVE_UNKNOWN;
+                size_t lo = 0, hi = state->nedges;
+                while (lo < hi) {
+                    size_t mid = lo + (hi - lo) / 2;
+                    if (state->edges[mid].site < a) lo = mid + 1;
+                    else hi = mid;
+                }
+                for (; lo < state->nedges && state->edges[lo].site == a;
+                     lo++) {
+                    if (nq >= LIVE_PATHS) return RISCVLINT_LIVE_UNKNOWN;
+                    queue[nq++] = state->edges[lo].target;
+                }
+                if (t) {
+                    if (nq >= LIVE_PATHS) return RISCVLINT_LIVE_UNKNOWN;
+                    queue[nq++] = t;
+                }
+                prev = a;
+                a += in->len;
+                continue;
+            }
             if (in->kind & LIVE_UNCOND) {
                 // V8's far jump goes where its two immediates say, for a
                 // walk that came through the auipc. One that starts on

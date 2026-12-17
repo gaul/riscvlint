@@ -1491,7 +1491,8 @@ static void mark_span(riscvlint_state *state, uint64_t vaddr, uint64_t size,
 // rewritten, which makes their words as unsettled as a relocated one's.
 // Both entries are 16 bytes. An .alternative entry holds the original
 // at +0 and the replacement at +4, each relative to its own field, and
-// the length of both at +10; a jump label is 4 bytes, at +0.
+// the length of both at +10; a jump label is 4 bytes, at +0, and the
+// target it may jump to is at +4, which riscvlint_state_set_edges gets.
 static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
                              size_t map_len, const Elf64_Ehdr *eh,
                              const Elf64_Shdr *sh, unsigned self)
@@ -1521,6 +1522,8 @@ static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
         const Elf64_Rela *r = (const Elf64_Rela *)(base + rs->sh_offset);
         const Elf64_Sym *y = (const Elf64_Sym *)(base + ys->sh_offset);
         size_t n = rs->sh_size / sizeof *r, ny = ys->sh_size / sizeof *y;
+        uint64_t *edges = NULL;
+        size_t nedges = 0;
         for (size_t j = 0; j < n; j++) {
             uint64_t o = r[j].r_offset, e = o - o % 16;
             uint64_t sym = r[j].r_info >> 32;
@@ -1546,13 +1549,40 @@ static void mark_patch_sites(riscvlint_state *state, const uint8_t *base,
                 len = (uint16_t)v;
             }
             mark_span(state, 0, sh[self].sh_size, at, len);
+            if (alt) continue;
+            // A target in another section, or none found, is outside
+            // this one, where the walk stops.
+            uint64_t target = UINT64_MAX;
+            for (size_t k = j > 8 ? j - 8 : 0; k < n && k < j + 8; k++) {
+                uint64_t s = r[k].r_info >> 32;
+                if (r[k].r_offset == e + 4 &&
+                    (uint32_t)r[k].r_info == R_RISCV_ADD32 && s < ny &&
+                    y[s].st_shndx == self)
+                    target = y[s].st_value + (uint64_t)r[k].r_addend;
+            }
+            uint64_t *g = realloc(edges, 2 * (nedges + 1) * sizeof *g);
+            if (!g) {
+                // The walk must not miss a path: a site with no edge
+                // goes nowhere it can follow.
+                target = UINT64_MAX;
+                riscvlint_state_set_edges(state, (uint64_t[]){ at, target },
+                                          1);
+                continue;
+            }
+            edges = g;
+            edges[2 * nedges] = at;
+            edges[2 * nedges + 1] = target;
+            nedges++;
         }
+        riscvlint_state_set_edges(state, edges, nedges);
+        free(edges);
     }
 }
 
 // A patch site in a linked image, by address.
 typedef struct {
     uint64_t at;
+    uint64_t target;    // a jump label's; 0 for an alternative
     uint16_t len;
 } patch_span;
 
@@ -1592,9 +1622,10 @@ static void patch_table(const uint8_t *base, size_t map_len,
         memcpy(&rep, p + 16 * k + 4, 4);
         if (alt) memcpy(&len, p + 16 * k + 10, 2);
         uint64_t e = lo + 16 * k;
-        g[(*n)++] = (patch_span){ e + (uint64_t)(int64_t)old, len };
-        if (alt)
-            g[(*n)++] = (patch_span){ e + 4 + (uint64_t)(int64_t)rep, len };
+        uint64_t to = e + 4 + (uint64_t)(int64_t)rep;
+        g[(*n)++] = (patch_span){ e + (uint64_t)(int64_t)old,
+                                  alt ? 0 : to, len };
+        if (alt) g[(*n)++] = (patch_span){ to, 0, len };
     }
 }
 
@@ -1787,8 +1818,26 @@ static void scan_section(csh handle, riscvlint_state *state,
         free(offs);
     }
     mark_patch_sites(state, base, map_len, eh, sh, self);
-    for (size_t k = 0; k < nspans; k++)
+    uint64_t *edges = malloc(2 * nspans * sizeof *edges + 1);
+    size_t nedges = 0;
+    for (size_t k = 0; k < nspans; k++) {
         mark_span(state, vaddr, size, spans[k].at, spans[k].len);
+        if (!spans[k].target || spans[k].at < vaddr ||
+            spans[k].at - vaddr >= size)
+            continue;
+        if (!edges) {
+            // As in mark_patch_sites: a site with no edge is a dead end.
+            riscvlint_state_set_edges(state,
+                                      (uint64_t[]){ spans[k].at,
+                                                    UINT64_MAX }, 1);
+            continue;
+        }
+        edges[2 * nedges] = spans[k].at;
+        edges[2 * nedges + 1] = spans[k].target;
+        nedges++;
+    }
+    riscvlint_state_set_edges(state, edges, nedges);
+    free(edges);
 
     report_ctx ctx = { handle, state, syms, name };
     riscvlint_scan(state, handle, code, size, vaddr,

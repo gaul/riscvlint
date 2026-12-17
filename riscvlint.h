@@ -298,6 +298,14 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
 void riscvlint_state_set_relocs(riscvlint_state *state,
                                 const uint64_t *offsets, size_t count);
 
+// Adds the edges a patched instruction may take at run time, as
+// `count` pairs of addresses: the site, then where it may go. A kernel
+// jump label is a nop or a j that the kernel toggles, so from the site
+// control may fall through or go to the target, whichever the file
+// holds. Call after riscvlint_state_set_section; calls accumulate.
+void riscvlint_state_set_edges(riscvlint_state *state,
+                               const uint64_t *pairs, size_t count);
+
 void riscvlint_state_set_extensions(riscvlint_state *state, unsigned exts);
 unsigned riscvlint_state_extensions(const riscvlint_state *state);
 

@@ -11,4 +11,4 @@ Optimization opportunities by type:
        2  instruction compressible to a base C form
        1  transfer to the instruction that follows it
 
-3 optimization opportunities in 9 instructions
+3 optimization opportunities in 16 instructions

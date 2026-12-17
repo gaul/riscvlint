@@ -2930,6 +2930,31 @@ static void test_data_range(csh handle)
     riscvlint_state_destroy(state);
 }
 
+static void test_jump_label_edge(csh handle)
+{
+    static const uint8_t code[] = {
+        0x05, 0x45,                 // li a0,1
+        0x13, 0x00, 0x00, 0x00,     // nop, a jump label to 0x100c
+        0x09, 0x45,                 // li a0,2
+        0x82, 0x80,                 // c.ret
+        0x01, 0x00,                 // c.nop
+        0xaa, 0x85,                 // mv a1,a0
+        0x82, 0x80,                 // c.ret
+    };
+    riscvlint_state *state = riscvlint_state_create();
+    CHECK(state != NULL);
+    if (!state) return;
+    CHECK(riscvlint_state_set_section(state, handle, code, sizeof code,
+                                      0x1000));
+    CHECK(riscvlint_liveness(state, 0x1002, 10) == RISCVLINT_LIVE_DEAD);
+    CHECK(!riscvlint_is_branch_target(state, 0x100c));
+    static const uint64_t edge[] = { 0x1002, 0x100c };
+    riscvlint_state_set_edges(state, edge, 1);
+    CHECK(riscvlint_liveness(state, 0x1002, 10) == RISCVLINT_LIVE_READ);
+    CHECK(riscvlint_is_branch_target(state, 0x100c));
+    riscvlint_state_destroy(state);
+}
+
 static void test_dead_def_ecall(csh handle)
 {
     static const uint8_t sys[] = {
@@ -7973,6 +7998,7 @@ int main(void)
     test_indexed_load(handle);
     test_dead_def_ecall(handle);
     test_data_range(handle);
+    test_jump_label_edge(handle);
     test_scaled_indexed_load(handle);
     test_zext_indexed_load(handle);
     test_sweep();
