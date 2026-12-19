@@ -2900,11 +2900,6 @@ static void test_cchain(csh handle)
     CHECK(!riscvlint_cchain_lookup(NULL, 0, NULL, NULL, NULL, NULL));
 }
 
-// An address computed for one indexed load, which Zilx does in one
-// instruction. The encodings are clang's for rv64gc.
-// An ecall reads its arguments from registers no field names, so a
-// walk across one cannot call them dead. rt_sigreturn never returns and
-// the next function redefines a7.
 static void test_data_range(csh handle)
 {
     static const uint8_t code[] = {
@@ -2955,6 +2950,9 @@ static void test_jump_label_edge(csh handle)
     riscvlint_state_destroy(state);
 }
 
+// An ecall reads its arguments from registers no field names, so a
+// walk across one cannot call them dead. rt_sigreturn never returns and
+// the next function redefines a7.
 static void test_dead_def_ecall(csh handle)
 {
     static const uint8_t sys[] = {
@@ -3013,6 +3011,8 @@ static void test_dead_def_canary(csh handle)
     CHECK(f.address == 0x1004);
 }
 
+// An address computed for one indexed load, which Zilx does in one
+// instruction. The encodings are clang's for rv64gc.
 static void test_indexed_load(csh handle)
 {
     riscvlint_finding f;
