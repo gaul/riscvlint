@@ -1685,13 +1685,19 @@ liveness walk over every path leaving the definition and reports only
 what that proves dead. The commonest shape is a frame pointer
 established and never used.
 
-Population: 22,199 sites -- C++ 14,151, Go 7,792, Rust 256 -- and the
-first check here that fires meaningfully on C++, where libxul's 5,443
-and libQt6Core's 5,203 nearly tie. The walk makes no ABI assumptions:
+Population: 20,903 sites -- C++ 12,876, Go 7,792, Rust 235 -- and the
+first check here that fires meaningfully on C++, led by libxul's 5,443
+and libQt6Core's 3,928. The walk makes no ABI assumptions:
 what a call may read and what a return exposes both differ between the
 C and Go conventions, and riscvlint cannot tell which it is looking at,
 so both answer "unknown" rather than guessing. An `ecall` or `ebreak`
 answers the same: its arguments are registers no field names.
+
+GCC's stack protector stores the canary with `ld rX,guard; sd
+rX,slot; li rX,0`, and the clear is deliberate, so the canary does not
+outlive the store. That `li` is not reported: 1,275 sites in
+libQt6Core, and 143,874 across Alpine's userland and kernel modules,
+71% of its userland dead definitions.
 
 ## copy its only reader could do without
 

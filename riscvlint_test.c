@@ -2977,6 +2977,42 @@ static void test_dead_def_ecall(csh handle)
     CHECK(f.address == 0x1000);
 }
 
+// GCC's stack protector clears the register it stored the canary from.
+// The clear is deliberate; the same li after another register's store
+// is not.
+static void test_dead_def_canary(csh handle)
+{
+    static const uint8_t user[] = {
+        0x1c, 0x60,                 // c.ld a5,0(s0), the guard
+        0x3e, 0xec,                 // c.sdsp a5,24(sp)
+        0x81, 0x47,                 // c.li a5,0
+        0x85, 0x47,                 // c.li a5,1
+        0x82, 0x80,                 // c.ret
+    };
+    CHECK(run_window(handle, check_dead_def, user, sizeof user, 0x1000,
+                     NULL) == 0);
+    static const uint8_t kernel[] = {
+        0x83, 0x37, 0x02, 0x58,     // ld a5,0x580(tp)
+        0x23, 0x34, 0xf4, 0xfc,     // sd a5,-56(s0)
+        0x93, 0x07, 0x00, 0x00,     // li a5,0
+        0x85, 0x47,                 // c.li a5,1
+        0x82, 0x80,                 // c.ret
+    };
+    CHECK(run_window(handle, check_dead_def, kernel, sizeof kernel, 0x1000,
+                     NULL) == 0);
+    static const uint8_t other[] = {
+        0x1c, 0x60,                 // c.ld a5,0(s0)
+        0x3a, 0xec,                 // c.sdsp a4,24(sp)
+        0x81, 0x47,                 // c.li a5,0
+        0x85, 0x47,                 // c.li a5,1
+        0x82, 0x80,                 // c.ret
+    };
+    riscvlint_finding f;
+    CHECK(run_window(handle, check_dead_def, other, sizeof other, 0x1000,
+                     &f) == 1);
+    CHECK(f.address == 0x1004);
+}
+
 static void test_indexed_load(csh handle)
 {
     riscvlint_finding f;
@@ -7997,6 +8033,7 @@ int main(void)
     test_swar_popcount(handle);
     test_indexed_load(handle);
     test_dead_def_ecall(handle);
+    test_dead_def_canary(handle);
     test_data_range(handle);
     test_jump_label_edge(handle);
     test_scaled_indexed_load(handle);

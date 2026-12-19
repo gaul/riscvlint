@@ -3781,6 +3781,38 @@ bool check_c_compressible(riscvlint_state *state, const cs_insn *insn,
     return true;
 }
 
+static bool rv_prev_insn(const riscvlint_state *state, uint64_t a,
+                         uint64_t *prev, unsigned *len);
+
+// GCC's stack protector stores the canary with `ld rX,guard; sd rX,slot;
+// li rX,0`, and clears rX so the canary does not outlive the store.
+static bool rv_canary_clear(const riscvlint_state *state, uint64_t a,
+                            uint32_t w, unsigned size, unsigned rd)
+{
+    unsigned r, rs1;
+    int64_t imm;
+    if (size == 2 ? (w & 0xf07fu) != 0x4001u
+                  : !rv_decode_addi(w, size, &r, &rs1, &imm) || rs1 != 0 ||
+                    imm != 0)
+        return false;
+    static const rv_mem_kind want[2][2] = {
+        { RV_MEM_SD, RV_MEM_SW }, { RV_MEM_LD, RV_MEM_LW } };
+    for (int k = 0; k < 2; k++) {
+        uint64_t p;
+        unsigned len, data, base;
+        uint32_t pw;
+        rv_mem_kind kind;
+        int64_t off;
+        if (!rv_prev_insn(state, a, &p, &len) ||
+            !riscvlint_word_at(state, p, &pw) ||
+            !rv_decode_mem(pw, len, &kind, &data, &base, &off) ||
+            data != rd || (kind != want[k][0] && kind != want[k][1]))
+            return false;
+        a = p;
+    }
+    return true;
+}
+
 bool check_dead_def(riscvlint_state *state, const cs_insn *insn,
                     riscvlint_finding *finding)
 {
@@ -3796,6 +3828,8 @@ bool check_dead_def(riscvlint_state *state, const cs_insn *insn,
     // A relocated instruction's operands are placeholders, and the
     // sequence it belongs to is decided at link time.
     if (riscvlint_is_relocated(state, insn->address)) return false;
+    if (rv_canary_clear(state, insn->address, w, insn->size, rd))
+        return false;
 
     if (riscvlint_liveness(state, insn->address + insn->size, rd) !=
         RISCVLINT_LIVE_DEAD)
