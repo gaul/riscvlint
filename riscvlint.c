@@ -3813,6 +3813,16 @@ static bool rv_canary_clear(const riscvlint_state *state, uint64_t a,
     return true;
 }
 
+// A divide or remainder by x0. No compiler divides by zero; the kernel's
+// cpu_relax() does it for the stall and discards the result.
+static bool rv_div_by_x0(uint32_t w, unsigned size)
+{
+    return size == 4 &&
+           (RV_OPCODE(w) == 0x33u || RV_OPCODE(w) == 0x3bu) &&
+           (w >> 25) == 0x01u && ((w >> 12) & 4u) &&
+           ((w >> 20) & 0x1fu) == 0u;
+}
+
 bool check_dead_def(riscvlint_state *state, const cs_insn *insn,
                     riscvlint_finding *finding)
 {
@@ -3828,7 +3838,8 @@ bool check_dead_def(riscvlint_state *state, const cs_insn *insn,
     // A relocated instruction's operands are placeholders, and the
     // sequence it belongs to is decided at link time.
     if (riscvlint_is_relocated(state, insn->address)) return false;
-    if (rv_canary_clear(state, insn->address, w, insn->size, rd))
+    if (rv_canary_clear(state, insn->address, w, insn->size, rd) ||
+        rv_div_by_x0(w, insn->size))
         return false;
 
     if (riscvlint_liveness(state, insn->address + insn->size, rd) !=

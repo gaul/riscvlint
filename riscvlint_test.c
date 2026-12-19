@@ -3011,6 +3011,31 @@ static void test_dead_def_canary(csh handle)
     CHECK(f.address == 0x1004);
 }
 
+// The kernel's cpu_relax() divides by x0 for the stall and discards the
+// result; a divide by another register is still dead.
+static void test_dead_def_div_x0(csh handle)
+{
+    static const uint8_t relax[] = {
+        0xb3, 0xc7, 0x07, 0x02,     // div a5,a5,zero
+        0x3b, 0x57, 0x07, 0x02,     // divuw a4,a4,zero
+        0xb3, 0xe7, 0x07, 0x02,     // rem a5,a5,zero
+        0x85, 0x47,                 // c.li a5,1
+        0x05, 0x47,                 // c.li a4,1
+        0x82, 0x80,                 // c.ret
+    };
+    CHECK(run_window(handle, check_dead_def, relax, sizeof relax, 0x1000,
+                     NULL) == 0);
+    static const uint8_t div[] = {
+        0xb3, 0xc7, 0xe7, 0x02,     // div a5,a5,a4
+        0x85, 0x47,                 // c.li a5,1
+        0x82, 0x80,                 // c.ret
+    };
+    riscvlint_finding f;
+    CHECK(run_window(handle, check_dead_def, div, sizeof div, 0x1000,
+                     &f) == 1);
+    CHECK(f.address == 0x1000);
+}
+
 // An address computed for one indexed load, which Zilx does in one
 // instruction. The encodings are clang's for rv64gc.
 static void test_indexed_load(csh handle)
@@ -8034,6 +8059,7 @@ int main(void)
     test_indexed_load(handle);
     test_dead_def_ecall(handle);
     test_dead_def_canary(handle);
+    test_dead_def_div_x0(handle);
     test_data_range(handle);
     test_jump_label_edge(handle);
     test_scaled_indexed_load(handle);

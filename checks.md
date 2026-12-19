@@ -1698,6 +1698,9 @@ rX,slot; li rX,0`, and the clear is deliberate, so the canary does not
 outlive the store. That `li` is not reported: 1,275 sites in
 libQt6Core, and 143,874 across Alpine's userland and kernel modules,
 71% of its userland dead definitions.
+A divide or remainder by `x0` is not reported either: the kernel's
+`cpu_relax()` issues `div rd,rd,zero` for the stall and discards the
+result, 407 sites in a clang-built 7.4-rc7 vmlinux.
 
 ## copy its only reader could do without
 
