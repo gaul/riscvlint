@@ -2163,6 +2163,65 @@ bool riscvlint_cchain_lookup(const riscvlint_cchain *c, int64_t value,
                              size_t *chains, size_t *insns, size_t *rebuilt,
                              bool *address);
 
+// ---- literal pools (`-l`) ----
+//
+// The constants the code loads instead of building: armlint's `-l`,
+// and the complement of `-c`. RISC-V has no PC-relative load, so a
+// literal is a load whose base register holds a known address: one an
+// `auipc` set, a `lui` (the absolute spelling), either followed by
+// `addi`, or gp once the code is seen setting gp with `auipc` +
+// `addi`. The tracking is per register within a straight line, like
+// the chain scan's, since a scheduler separates an `auipc` from its
+// load as readily as a `lui` from its `addi`.
+//
+// What the load reads is the container's business, so the caller
+// says, through riscvlint_section_fn, which section an address lands
+// in and what kind of section it is. Only a load from a non-writable
+// section with contents reads a constant; a load from the GOT reads an
+// address the dynamic linker filled, and one from anywhere else
+// writable reads a variable. Those are counted and set aside.
+//
+// The loads are recorded during the scan and resolved when the report
+// is printed, because the gp a load is relative to may be set by code
+// later in the file. So the hooks must stay valid until then.
+
+typedef enum {
+    RISCVLINT_DATA_NONE = 0,    // outside every section the file maps
+    RISCVLINT_DATA_CONST,       // allocated, not writable, has contents
+    RISCVLINT_DATA_GOT,         // .got: an address the loader filled
+    RISCVLINT_DATA_WRITABLE,    // any other writable section, .bss too
+    RISCVLINT_DATA_UNLINKED,    // an object's: the linker has yet to say
+} riscvlint_data_kind;
+
+// The name of the section holding `vaddr`, or NULL, with its kind. The
+// name must stay valid as long as the report.
+typedef const char *(*riscvlint_section_fn)(void *ctx, uint64_t vaddr,
+                                            unsigned *kind);
+
+typedef struct riscvlint_literals riscvlint_literals;
+
+riscvlint_literals *riscvlint_literals_create(void);
+void riscvlint_literals_destroy(riscvlint_literals *l);
+// `read` serves the bytes of RISCVLINT_DATA_CONST sections, as
+// riscvlint_state_set_image's provider does.
+void riscvlint_literals_set_hooks(riscvlint_literals *l,
+                                  riscvlint_section_fn where, void *where_ctx,
+                                  riscvlint_read_fn read, void *read_ctx);
+// Walks `len` bytes at `vaddr`. `targets`, as for the chain scan, is
+// the state whose side-entry map says where a branch lands, and whose
+// extensions price a value for `li`; without it nothing is gated.
+void riscvlint_literals_scan(riscvlint_literals *l, csh handle,
+                             riscvlint_state *targets,
+                             const uint8_t *code, size_t len, uint64_t vaddr);
+void riscvlint_literals_print(riscvlint_literals *l, const char *path,
+                              bool samples);
+// For the tests: the constant loads, the entries, and one entry's
+// loads and bits.
+size_t riscvlint_literals_loads(riscvlint_literals *l);
+size_t riscvlint_literals_entries(riscvlint_literals *l);
+bool riscvlint_literals_lookup(riscvlint_literals *l, uint64_t addr,
+                               size_t *loads, uint64_t *bits);
+
 // ---- ISA census ----
 //
 // A by-extension tally of every instruction decoded: armlint's census

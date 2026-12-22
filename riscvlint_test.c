@@ -2681,6 +2681,65 @@ static void test_sweep(void)
     sweep_space("four-byte (2^32)", 4, 0x100000000ull, nthreads);
 }
 
+// Literal pools. Addresses as the code sits at 0x1000: a0 reads 0x1040
+// in a constant section, a1 is moved to 0x1048 by an `addi` and reads
+// there and at 0x1050, which is writable. After the `ret` nothing is
+// known, and the gp load waits on a gp the code never sets.
+static const uint8_t lit_code[] = {
+    0x17, 0x05, 0x00, 0x00,        // auipc a0,0           a0 = 0x1000
+    0x28, 0x61,                    // c.ld a0,64(a0)       0x1040, constant
+    0x97, 0x05, 0x00, 0x00,        // auipc a1,0           a1 = 0x1006
+    0x93, 0x85, 0x25, 0x04,        // addi a1,a1,66        a1 = 0x1048
+    0x90, 0x61,                    // c.ld a2,0(a1)        0x1048, constant
+    0x94, 0x65,                    // c.ld a3,8(a1)        0x1050, writable
+    0x82, 0x80,                    // c.ret
+    0x9c, 0x61,                    // c.ld a5,0(a1)        a1 unknown here
+    0x83, 0xa2, 0x81, 0x00,        // lw t0,8(gp)          gp never set
+};
+
+static const char *lit_where(void *ctx, uint64_t vaddr, unsigned *kind)
+{
+    (void)ctx;
+    if (vaddr >= 0x1040 && vaddr < 0x1050) {
+        *kind = RISCVLINT_DATA_CONST;
+        return ".rodata";
+    }
+    if (vaddr >= 0x1050 && vaddr < 0x1060) {
+        *kind = RISCVLINT_DATA_WRITABLE;
+        return ".data";
+    }
+    *kind = RISCVLINT_DATA_NONE;
+    return NULL;
+}
+
+static bool lit_read(void *ctx, uint64_t vaddr, void *out, size_t n)
+{
+    (void)ctx;
+    uint8_t *o = out;
+    for (size_t i = 0; i < n; i++) o[i] = (uint8_t)(vaddr + i);
+    return true;
+}
+
+static void test_literals(csh handle)
+{
+    riscvlint_literals *l = riscvlint_literals_create();
+    CHECK(l != NULL);
+    if (!l) return;
+    riscvlint_literals_set_hooks(l, lit_where, NULL, lit_read, NULL);
+    riscvlint_literals_scan(l, handle, NULL, lit_code, sizeof lit_code,
+                            0x1000);
+    CHECK(riscvlint_literals_loads(l) == 2);
+    CHECK(riscvlint_literals_entries(l) == 2);
+    size_t loads = 0;
+    uint64_t bits = 0;
+    CHECK(riscvlint_literals_lookup(l, 0x1040, &loads, &bits));
+    CHECK(loads == 1 && bits == 0x4746454443424140ull);
+    CHECK(riscvlint_literals_lookup(l, 0x1048, &loads, NULL));
+    CHECK(loads == 1);
+    CHECK(!riscvlint_literals_lookup(l, 0x1050, NULL, NULL));
+    riscvlint_literals_destroy(l);
+}
+
 // Constant chains. The encodings are clang's for rv64gc; the buffer
 // holds one four-byte chain, one compressed three-step chain, two
 // single-instruction materializations, and the four-byte chain again
@@ -8055,6 +8114,7 @@ int main(void)
     test_zero_store_run(handle);
     test_bitcast_through_frame(handle);
     test_cchain(handle);
+    test_literals(handle);
     test_swar_popcount(handle);
     test_indexed_load(handle);
     test_dead_def_ecall(handle);

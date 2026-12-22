@@ -38,6 +38,7 @@
 #define SHF_WRITE     0x1
 #define SHF_ALLOC     0x2
 #define SHF_EXECINSTR 0x4
+#define SHF_TLS       0x400
 #define STT_FUNC      2
 #define SHT_RISCV_ATTRIBUTES 0x70000003
 #define EF_RISCV_RVC  0x1
@@ -412,6 +413,7 @@ static unsigned audits;
 // replacement, as armlint's is: it answers a question about the binary
 // that the findings do not.
 static bool cchain_mode;
+static bool literals_mode;
 // -u: report the instruction pairs a fusing core would issue as one, and
 // the near misses, instead of the lint scan. A replacement like -i, for
 // the same reason: it describes the code for a core rather than
@@ -1422,6 +1424,52 @@ static bool image_read(void *ctx, uint64_t vaddr, void *out, size_t n)
     return false;
 }
 
+// riscvlint_section_fn for the literal report: the section an address
+// lands in, and whether a load from it reads a constant. Only what
+// image_read would serve is one; `.data.rel.ro` is writable, since the
+// loader relocates into it, and so is the GOT, which is counted apart
+// because what it holds is an address.
+static const char *section_of(void *ctx, uint64_t vaddr, unsigned *kind)
+{
+    const image *im = ctx;
+    *kind = RISCVLINT_DATA_NONE;
+    // An object's sections all sit at 0, and its addresses wait on
+    // relocations.
+    if (im->eh->e_type == ET_REL) {
+        *kind = RISCVLINT_DATA_UNLINKED;
+        return NULL;
+    }
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(im->base + im->eh->e_shoff);
+    const char *shstr = NULL;
+    size_t shstr_len = 0;
+    if (im->eh->e_shstrndx < im->eh->e_shnum) {
+        const Elf64_Shdr *s = &sh[im->eh->e_shstrndx];
+        if (s->sh_offset < im->map_len && s->sh_size &&
+            s->sh_size <= im->map_len - s->sh_offset &&
+            im->base[s->sh_offset + s->sh_size - 1] == '\0') {
+            shstr = (const char *)(im->base + s->sh_offset);
+            shstr_len = s->sh_size;
+        }
+    }
+    for (unsigned i = 0; i < im->eh->e_shnum; i++) {
+        if ((sh[i].sh_flags & SHF_ALLOC) == 0) continue;
+        if (sh[i].sh_flags & SHF_TLS) continue;     // not at its address
+        if (!sh[i].sh_addr || !sh[i].sh_size) continue;
+        if (vaddr < sh[i].sh_addr || vaddr - sh[i].sh_addr >= sh[i].sh_size)
+            continue;
+        const char *name = shstr && sh[i].sh_name < shstr_len
+            ? shstr + sh[i].sh_name : NULL;
+        if (name && strncmp(name, ".got", 4) == 0)
+            *kind = RISCVLINT_DATA_GOT;
+        else if ((sh[i].sh_flags & SHF_WRITE) || sh[i].sh_type == SHT_NOBITS)
+            *kind = RISCVLINT_DATA_WRITABLE;
+        else
+            *kind = RISCVLINT_DATA_CONST;
+        return name;
+    }
+    return NULL;
+}
+
 // ---- the hooks the constant census needs ----
 
 typedef struct {
@@ -1897,9 +1945,21 @@ static int scan_file(csh handle, const char *path)
         riscvlint_fusion *fusion = NULL;
         anchor_ctx actx = { base, map_len, eh, &syms };
         riscvlint_cchain *cchain = NULL;
+        riscvlint_literals *literals = NULL;
+        if (literals_mode) {
+            literals = riscvlint_literals_create();
+            if (!literals) {
+                free(syms.e);
+                munmap((void *)base, map_len);
+                return -1;
+            }
+            riscvlint_literals_set_hooks(literals, section_of, &im,
+                                         image_read, &im);
+        }
         if (cchain_mode) {
             cchain = riscvlint_cchain_create();
             if (!cchain) {
+                riscvlint_literals_destroy(literals);
                 free(syms.e);
                 munmap((void *)base, map_len);
                 return -1;
@@ -1911,6 +1971,7 @@ static int scan_file(csh handle, const char *path)
             fusion = riscvlint_fusion_create();
             if (!fusion) {
                 riscvlint_cchain_destroy(cchain);
+                riscvlint_literals_destroy(literals);
                 free(syms.e);
                 munmap((void *)base, map_len);
                 return -1;
@@ -1921,6 +1982,7 @@ static int scan_file(csh handle, const char *path)
             if (!census) {
                 riscvlint_fusion_destroy(fusion);
                 riscvlint_cchain_destroy(cchain);
+                riscvlint_literals_destroy(literals);
                 free(syms.e);
                 munmap((void *)base, map_len);
                 return -1;
@@ -1932,6 +1994,7 @@ static int scan_file(csh handle, const char *path)
                 riscvlint_census_destroy(census);
                 riscvlint_fusion_destroy(fusion);
                 riscvlint_cchain_destroy(cchain);
+                riscvlint_literals_destroy(literals);
                 free(syms.e);
                 munmap((void *)base, map_len);
                 return -1;
@@ -1947,6 +2010,7 @@ static int scan_file(csh handle, const char *path)
                 riscvlint_census_destroy(census);
                 riscvlint_fusion_destroy(fusion);
                 riscvlint_cchain_destroy(cchain);
+                riscvlint_literals_destroy(literals);
                 free(syms.e);
                 munmap((void *)base, map_len);
                 return -1;
@@ -2050,7 +2114,7 @@ static int scan_file(csh handle, const char *path)
             size_t ndata = data_ranges(msyms, nmsyms, i, sh[i].sh_size,
                                        &data);
             bool set = false;
-            if (cchain || fusion) {
+            if (cchain || fusion || literals) {
                 // Both scans want the side-entry map to know where a
                 // branch lands, and only the lint state builds one. A
                 // -i -c run has no state, so the chains a target splits
@@ -2065,6 +2129,9 @@ static int scan_file(csh handle, const char *path)
             if (cchain)
                 riscvlint_cchain_scan(cchain, handle, set ? state : NULL,
                                       code, sh[i].sh_size, sh[i].sh_addr);
+            if (literals)
+                riscvlint_literals_scan(literals, handle, set ? state : NULL,
+                                        code, sh[i].sh_size, sh[i].sh_addr);
             if (fusion)
                 riscvlint_fusion_scan(fusion, handle, set ? state : NULL,
                                       code, sh[i].sh_size, sh[i].sh_addr);
@@ -2117,6 +2184,10 @@ static int scan_file(csh handle, const char *path)
             riscvlint_cchain_print(cchain, path, verbose);
             riscvlint_cchain_destroy(cchain);
         }
+        if (literals) {
+            riscvlint_literals_print(literals, path, verbose);
+            riscvlint_literals_destroy(literals);
+        }
         free(syms.e);
     }
     munmap((void *)base, map_len);
@@ -2134,7 +2205,8 @@ static int cmp_tally(const void *a, const void *b)
 // spelling, and a one-letter alias, kept because the letters predate the
 // names and scripts use them. The letters shared with armlint and x86lint
 // (-v, -i, -c, -m, -a and --json) mean the same thing in all three tools,
-// so a reader of one report can read the others, and so do the long names.
+// and -l the same as in armlint, so a reader of one report can read the
+// others, and so do the long names.
 // Both of them spell --function -f, which is why the fusion report is -u.
 // This table is also what --help and a usage error print, so no option can
 // be parsed without being documented.
@@ -2145,6 +2217,7 @@ enum option_id {
     OPT_REGISTERS,
     OPT_FUSION,
     OPT_CONSTANTS,
+    OPT_LITERALS,
     OPT_JSON,
     OPT_ASSUME,
     OPT_DEBUG_DIR,
@@ -2177,6 +2250,8 @@ static const struct option_spec options[] = {
      "a macro-op fusion report in place of the lint scan"},
     {OPT_CONSTANTS, "-c", "--constants", NULL,
      "also report the constants the code builds, by cost"},
+    {OPT_LITERALS, "-l", "--literals", NULL,
+     "also report the constants the code loads, and their pools"},
     {OPT_JSON, NULL, "--json", NULL,
      "the findings as a JSON document on stdout"},
     {OPT_ASSUME, "-m", "--assume", "EXT",
@@ -2281,6 +2356,9 @@ int main(int argc, char **argv)
         case OPT_CONSTANTS:
             cchain_mode = true;
             break;
+        case OPT_LITERALS:
+            literals_mode = true;
+            break;
         case OPT_JSON:
             json_mode = true;
             break;
@@ -2366,6 +2444,11 @@ int main(int argc, char **argv)
     }
     if (json_mode && cchain_mode) {
         fprintf(stderr, "%s: --json and --constants are separate reports; "
+                "pick one\n", argv[0]);
+        return 2;
+    }
+    if (json_mode && literals_mode) {
+        fprintf(stderr, "%s: --json and --literals are separate reports; "
                 "pick one\n", argv[0]);
         return 2;
     }

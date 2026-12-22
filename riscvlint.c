@@ -9976,6 +9976,642 @@ void riscvlint_cchain_print(const riscvlint_cchain *c, const char *path,
     printf("\n");
 }
 
+// ---- literal pools ----
+//
+// See riscvlint.h for what a literal is here, and why the loads are
+// recorded during the scan and resolved when the report prints.
+
+#define LIT_SAMPLES 3
+#define LIT_TOP     20
+#define LIT_SECTIONS 8
+
+enum { LIT_BASE_AUIPC, LIT_BASE_LUI, LIT_BASE_GP, LIT_NBASES };
+
+// A load's form, which fixes the entry's width and how its bytes reach
+// the register.
+enum {
+    LIT_LB, LIT_LBU, LIT_LH, LIT_LHU, LIT_LW, LIT_LWU, LIT_LD,
+    LIT_FLW, LIT_FLD, LIT_VEC, LIT_NFORMS
+};
+static const char *const lit_form_names[LIT_NFORMS] = {
+    "lb", "lbu", "lh", "lhu", "lw", "lwu", "ld", "flw", "fld", "vector",
+};
+// A vector load's width is vl's, which the code does not show, so it
+// is counted but makes no entry.
+static const unsigned lit_form_size[LIT_NFORMS] = {
+    1, 1, 2, 2, 4, 4, 8, 4, 8, 0,
+};
+
+typedef struct {
+    uint64_t pc;
+    uint64_t addr;
+    uint8_t form;
+    uint8_t base;
+    bool adjacent;          // the auipc or lui is the instruction before
+    bool pending;           // addr is an offset from a gp not yet known
+} lit_load;
+
+typedef struct {
+    uint64_t addr;
+    uint64_t bits;          // the bytes, little-endian
+    const char *section;
+    unsigned size;
+    uint8_t form;           // the first load's
+    size_t loads;
+    bool used;
+} lit_entry;
+
+typedef struct {
+    bool valid;
+    uint8_t base;
+    uint64_t value;
+    uint64_t at;            // the auipc or lui
+} lit_reg;
+
+struct riscvlint_literals {
+    lit_load *loads;
+    size_t nloads, loads_cap;
+    lit_entry *ents;        // open-addressed on (addr, size)
+    size_t ents_cap, ents_used;
+    uint64_t insns;
+    uint64_t gp;
+    bool gp_seen, gp_conflict;
+    li_exts exts;
+    bool exts_set;
+    bool resolved, overflowed;
+    // What resolving found.
+    uint64_t constant, by_form[LIT_NFORMS], by_base[LIT_NBASES], adjacent;
+    uint64_t got, writable, outside, unlinked, gp_unknown, unread;
+    // What building each load's value would take instead: li in 1..5
+    // instructions, then 6 or more; and the floating-point loads.
+    uint64_t li_n[6], ints, fzero, ffli, frest;
+    riscvlint_section_fn where;
+    void *where_ctx;
+    riscvlint_read_fn read;
+    void *read_ctx;
+};
+
+riscvlint_literals *riscvlint_literals_create(void)
+{
+    return calloc(1, sizeof(riscvlint_literals));
+}
+
+void riscvlint_literals_destroy(riscvlint_literals *l)
+{
+    if (!l) return;
+    free(l->loads);
+    free(l->ents);
+    free(l);
+}
+
+void riscvlint_literals_set_hooks(riscvlint_literals *l,
+                                  riscvlint_section_fn where, void *where_ctx,
+                                  riscvlint_read_fn read, void *read_ctx)
+{
+    if (!l) return;
+    l->where = where;
+    l->where_ctx = where_ctx;
+    l->read = read;
+    l->read_ctx = read_ctx;
+}
+
+static int lit_form_of(rv_mem_kind k)
+{
+    switch (k) {
+    case RV_MEM_LB: return LIT_LB;
+    case RV_MEM_LBU: return LIT_LBU;
+    case RV_MEM_LH: return LIT_LH;
+    case RV_MEM_LHU: return LIT_LHU;
+    case RV_MEM_LW: return LIT_LW;
+    case RV_MEM_LWU: return LIT_LWU;
+    case RV_MEM_LD: return LIT_LD;
+    case RV_MEM_FLW: return LIT_FLW;
+    case RV_MEM_FLD: return LIT_FLD;
+    default: return -1;
+    }
+}
+
+// A unit-stride vector load, `vle<n>.v` and its whole-register and mask
+// forms: LOAD-FP with a vector width and mop 0. Its base is rs1.
+static bool lit_vector_load(uint32_t w, unsigned *base)
+{
+    if (RV_OPCODE(w) != 0x07u) return false;
+    unsigned f3 = (w >> 12) & 7u;
+    if (f3 != 0 && f3 < 5) return false;    // flh, flw, fld, flq
+    if ((w >> 26) & 3u) return false;       // strided or indexed
+    *base = (w >> 15) & 0x1fu;
+    return true;
+}
+
+static void lit_record(riscvlint_literals *l, uint64_t pc, uint64_t addr,
+                       int form, unsigned base, bool adjacent,
+                       bool pending)
+{
+    if (l->nloads == l->loads_cap) {
+        size_t cap = l->loads_cap ? 2 * l->loads_cap : 256;
+        lit_load *n = realloc(l->loads, cap * sizeof *n);
+        if (!n) { l->overflowed = true; return; }
+        l->loads = n;
+        l->loads_cap = cap;
+    }
+    lit_load *d = &l->loads[l->nloads++];
+    d->pc = pc;
+    d->addr = addr;
+    d->form = (uint8_t)form;
+    d->base = (uint8_t)base;
+    d->adjacent = adjacent;
+    d->pending = pending;
+    l->resolved = false;
+}
+
+void riscvlint_literals_scan(riscvlint_literals *l, csh handle,
+                             riscvlint_state *targets,
+                             const uint8_t *code, size_t len, uint64_t vaddr)
+{
+    if (!l) return;
+    if (!l->exts_set) {
+        // Priced under the object's own extensions, as check_long_li
+        // prices a chain; with no state nothing is gated.
+        li_exts all = { true, true, true, true };
+        l->exts = targets ? li_exts_of(targets) : all;
+        l->exts_set = true;
+    }
+    cs_insn *insn = cs_malloc(handle);
+    if (!insn) return;
+
+    lit_reg reg[32];
+    memset(reg, 0, sizeof reg);
+    bool cached = targets && targets->dec && code == targets->code &&
+                  len == targets->size && vaddr == targets->vaddr &&
+                  handle == targets->handle;
+    uint64_t addr = vaddr, prev = UINT64_MAX;
+    while (len - (size_t)(addr - vaddr) >= 2) {
+        uint64_t at = addr, next = addr;
+        bool ok;
+        if (cached) {
+            ok = dec_insn(targets, addr, insn, &next);
+        } else {
+            const uint8_t *p = code + (addr - vaddr);
+            size_t remain = len - (size_t)(addr - vaddr);
+            ok = cs_disasm_iter(handle, &p, &remain, &next, insn);
+        }
+        if (!ok) {
+            memset(reg, 0, sizeof reg);
+            addr += 2;
+            prev = UINT64_MAX;
+            continue;
+        }
+        addr = next;
+        l->insns++;
+        uint32_t w = 0;
+        memcpy(&w, code + (at - vaddr), insn->size < 4 ? insn->size : 4);
+
+        // A branch landing here brings registers from elsewhere.
+        if (targets && riscvlint_is_branch_target(targets, at))
+            memset(reg, 0, sizeof reg);
+
+        // A load through a known base reads a fixed address.
+        rv_mem_kind kind;
+        unsigned data, base = 0;
+        int64_t off = 0;
+        int form = -1;
+        if (rv_decode_mem(w, insn->size, &kind, &data, &base, &off))
+            form = lit_form_of(kind);
+        else if (insn->size == 4 && lit_vector_load(w, &base))
+            form = LIT_VEC;
+        if (form >= 0 && base == 3) {
+            // gp, which the startup code set. Resolved when the report
+            // prints, unless it was set in this straight line.
+            if (reg[3].valid)
+                lit_record(l, at, reg[3].value + (uint64_t)off, form,
+                           LIT_BASE_GP, false, false);
+            else
+                lit_record(l, at, (uint64_t)off, form, LIT_BASE_GP, false,
+                           true);
+        } else if (form >= 0 && base != 0 && reg[base].valid) {
+            lit_record(l, at, reg[base].value + (uint64_t)off, form,
+                       reg[base].base, reg[base].at == prev, false);
+        }
+
+        // What this instruction makes known, read before its writes
+        // clear its sources.
+        lit_reg nv = { 0 };
+        int nrd = -1;
+        unsigned rd, rs1;
+        int64_t imm;
+        if (insn->size == 4 && rv_decode_auipc(w, &rd, &imm) && rd) {
+            nrd = (int)rd;
+            nv = (lit_reg){ true, LIT_BASE_AUIPC, at + (uint64_t)imm, at };
+        } else if (decode_const(w, insn->size, &rd, &imm) &&
+                   (insn->size == 4 ? RV_OPCODE(w) == 0x37u
+                                    : (w & 0xe003u) == 0x6001u)) {
+            nrd = (int)rd;
+            nv = (lit_reg){ true, LIT_BASE_LUI, (uint64_t)imm, at };
+        } else if (rv_decode_base_add(w, insn->size, &rd, &rs1, &imm) && rd &&
+                   rs1 < 32 && reg[rs1].valid) {
+            nrd = (int)rd;
+            nv = reg[rs1];
+            nv.value += (uint64_t)imm;
+            // `auipc gp` + `addi gp,gp`: the startup code setting gp.
+            if (rd == 3 && rs1 == 3 && nv.base == LIT_BASE_AUIPC) {
+                if (!l->gp_seen) {
+                    l->gp = nv.value;
+                    l->gp_seen = true;
+                } else if (l->gp != nv.value) {
+                    l->gp_conflict = true;
+                }
+            }
+        }
+
+        // Asking capstone what an instruction writes is most of this
+        // scan's cost, and most instructions run with nothing known.
+        bool any = false;
+        for (unsigned r = 1; r < 32 && !any; r++) any = reg[r].valid;
+        if (any) {
+            cs_regs rr, rw;
+            uint8_t nr = 0, nw = 0;
+            if (cs_regs_access(handle, insn, rr, &nr, rw, &nw) == CS_ERR_OK) {
+                for (uint8_t i = 0; i < nw; i++) {
+                    unsigned n = cs_reg_to_num(rw[i]);
+                    if (n < 32) reg[n].valid = false;
+                }
+            } else {
+                memset(reg, 0, sizeof reg);
+            }
+        }
+        if (nrd > 0) reg[nrd] = nv;
+        // A call or a jump ends the straight line.
+        if (rv_ends_region(w, insn->size)) memset(reg, 0, sizeof reg);
+        prev = at;
+    }
+    cs_free(insn, 1);
+}
+
+// The value a load of `bits` leaves in the register, as li would have
+// to build it.
+static int64_t lit_value(unsigned form, uint64_t bits)
+{
+    switch (form) {
+    case LIT_LB: return sign_extend(bits & 0xffu, 8);
+    case LIT_LH: return sign_extend(bits & 0xffffu, 16);
+    case LIT_LW: case LIT_FLW: return sign_extend(bits & 0xffffffffu, 32);
+    default: return (int64_t)bits;
+    }
+}
+
+static unsigned lit_li_cost(const riscvlint_literals *l, int64_t v)
+{
+    li_seq s;
+    li_best(v, &l->exts, &s);
+    return s.n ? s.n : 1;
+}
+
+static lit_entry *lit_entry_get(riscvlint_literals *l, uint64_t addr,
+                                unsigned size)
+{
+    if (2 * (l->ents_used + 1) > l->ents_cap) {
+        size_t cap = l->ents_cap ? 2 * l->ents_cap : 256;
+        lit_entry *n = calloc(cap, sizeof *n);
+        if (!n) { l->overflowed = true; return NULL; }
+        for (size_t i = 0; i < l->ents_cap; i++) {
+            if (!l->ents[i].used) continue;
+            size_t j = cchain_hash(l->ents[i].addr * 16 + l->ents[i].size) &
+                       (cap - 1);
+            while (n[j].used) j = (j + 1) & (cap - 1);
+            n[j] = l->ents[i];
+        }
+        free(l->ents);
+        l->ents = n;
+        l->ents_cap = cap;
+    }
+    size_t j = cchain_hash(addr * 16 + size) & (l->ents_cap - 1);
+    while (l->ents[j].used) {
+        if (l->ents[j].addr == addr && l->ents[j].size == size)
+            return &l->ents[j];
+        j = (j + 1) & (l->ents_cap - 1);
+    }
+    l->ents[j].used = true;
+    l->ents[j].addr = addr;
+    l->ents[j].size = size;
+    l->ents_used++;
+    return &l->ents[j];
+}
+
+static void lit_resolve(riscvlint_literals *l)
+{
+    if (l->resolved) return;
+    free(l->ents);
+    l->ents = NULL;
+    l->ents_cap = l->ents_used = 0;
+    l->constant = l->adjacent = 0;
+    l->got = l->writable = l->outside = l->unlinked = 0;
+    l->gp_unknown = l->unread = 0;
+    memset(l->by_form, 0, sizeof l->by_form);
+    memset(l->by_base, 0, sizeof l->by_base);
+    memset(l->li_n, 0, sizeof l->li_n);
+    l->ints = l->fzero = l->ffli = l->frest = 0;
+    for (size_t i = 0; i < l->nloads; i++) {
+        const lit_load *d = &l->loads[i];
+        uint64_t addr = d->addr;
+        if (d->pending) {
+            if (!l->gp_seen || l->gp_conflict) { l->gp_unknown++; continue; }
+            addr = l->gp + d->addr;
+        }
+        unsigned kind = RISCVLINT_DATA_NONE;
+        const char *name = l->where ? l->where(l->where_ctx, addr, &kind)
+                                    : NULL;
+        switch (kind) {
+        case RISCVLINT_DATA_CONST: break;
+        case RISCVLINT_DATA_GOT: l->got++; continue;
+        case RISCVLINT_DATA_WRITABLE: l->writable++; continue;
+        case RISCVLINT_DATA_UNLINKED: l->unlinked++; continue;
+        default: l->outside++; continue;
+        }
+        unsigned size = lit_form_size[d->form];
+        uint8_t buf[8] = { 0 };
+        if (size && (!l->read || !l->read(l->read_ctx, addr, buf, size))) {
+            l->unread++;
+            continue;
+        }
+        l->constant++;
+        l->by_form[d->form]++;
+        l->by_base[d->base]++;
+        if (d->adjacent && d->base == LIT_BASE_AUIPC) l->adjacent++;
+        if (!size) continue;
+        uint64_t bits = 0;
+        for (unsigned k = 0; k < size; k++)
+            bits |= (uint64_t)buf[k] << (8 * k);
+        // Priced per load, by the value its own form leaves in the
+        // register: two loads of one entry may read it differently.
+        if (d->form == LIT_FLW || d->form == LIT_FLD) {
+            if (bits == 0) l->fzero++;
+            else if (rv_fli_entry(bits, size) >= 0) l->ffli++;
+            else l->frest++;
+        } else {
+            unsigned c = lit_li_cost(l, lit_value(d->form, bits));
+            l->li_n[c > 6 ? 5 : c - 1]++;
+            l->ints++;
+        }
+        lit_entry *e = lit_entry_get(l, addr, size);
+        if (!e) continue;
+        if (!e->loads) {
+            e->bits = bits;
+            e->section = name;
+            e->form = d->form;
+        }
+        e->loads++;
+    }
+    l->resolved = true;
+}
+
+static int lit_cmp_addr(const void *a, const void *b)
+{
+    const lit_entry *x = *(const lit_entry *const *)a;
+    const lit_entry *y = *(const lit_entry *const *)b;
+    if (x->addr != y->addr) return x->addr < y->addr ? -1 : 1;
+    return x->size < y->size ? -1 : x->size > y->size;
+}
+
+static int lit_cmp_value(const void *a, const void *b)
+{
+    const lit_entry *x = *(const lit_entry *const *)a;
+    const lit_entry *y = *(const lit_entry *const *)b;
+    if (x->size != y->size) return x->size < y->size ? -1 : 1;
+    if (x->bits != y->bits) return x->bits < y->bits ? -1 : 1;
+    return x->addr < y->addr ? -1 : x->addr > y->addr;
+}
+
+typedef struct {
+    const lit_entry *first;     // lowest address of the value
+    size_t loads, entries;
+    uint64_t samples[LIT_SAMPLES];
+    unsigned nsamples;
+} lit_value_row;
+
+static int lit_cmp_row(const void *a, const void *b)
+{
+    const lit_value_row *x = a, *y = b;
+    if (x->loads != y->loads) return x->loads > y->loads ? -1 : 1;
+    if (x->first->size != y->first->size)
+        return x->first->size > y->first->size ? -1 : 1;
+    return x->first->bits < y->first->bits ? -1
+                                             : x->first->bits > y->first->bits;
+}
+
+static void lit_print_value(const lit_entry *e)
+{
+    printf("%-3s 0x%0*" PRIx64, lit_form_names[e->form], (int)(2 * e->size),
+           e->bits);
+    if (e->form == LIT_FLD) {
+        double d;
+        memcpy(&d, &e->bits, sizeof d);
+        printf(" (%g)", d);
+    } else if (e->form == LIT_FLW) {
+        uint32_t b = (uint32_t)e->bits;
+        float f;
+        memcpy(&f, &b, sizeof f);
+        printf(" (%g)", (double)f);
+    }
+}
+
+void riscvlint_literals_print(riscvlint_literals *l, const char *path,
+                              bool samples)
+{
+    if (!l) return;
+    lit_resolve(l);
+    double share = l->insns ? 100.0 * (double)l->constant / (double)l->insns
+                            : 0.0;
+    printf("Literal pools in %s: %" PRIu64 " instructions, %" PRIu64
+           " constant loads (%.2f%%)\n", path, l->insns, l->constant, share);
+    printf("  not constants: %" PRIu64 " read the GOT, %" PRIu64
+           " writable data, %" PRIu64 " no section", l->got, l->writable,
+           l->outside);
+    if (l->unlinked) printf(", %" PRIu64 " await the linker", l->unlinked);
+    if (l->gp_unknown)
+        printf(", %" PRIu64 " gp-relative with gp %s", l->gp_unknown,
+               l->gp_conflict ? "set twice" : "never set");
+    if (l->unread) printf(", %" PRIu64 " unreadable", l->unread);
+    printf("\n");
+    if (!l->constant) {
+        if (l->overflowed)
+            printf("  note: a table could not grow; the figures above are "
+                   "low\n");
+        printf("\n");
+        return;
+    }
+
+    printf("  by form:");
+    for (unsigned f = 0; f < LIT_NFORMS; f++)
+        printf("%s %s %" PRIu64, f ? "," : "", lit_form_names[f],
+               l->by_form[f]);
+    printf("\n  by base: auipc %" PRIu64 " (%" PRIu64 " directly before the "
+           "load), lui %" PRIu64 ", gp %" PRIu64 "\n",
+           l->by_base[LIT_BASE_AUIPC], l->adjacent, l->by_base[LIT_BASE_LUI],
+           l->by_base[LIT_BASE_GP]);
+
+    size_t n = 0;
+    const lit_entry **v = l->ents_used
+        ? malloc(l->ents_used * sizeof *v) : NULL;
+    if (l->ents_used && !v) {
+        printf("  note: out of memory; the entries are not reported\n\n");
+        return;
+    }
+    for (size_t i = 0; i < l->ents_cap; i++)
+        if (l->ents[i].used) v[n++] = &l->ents[i];
+    if (!n) {
+        printf("  entries: none; every constant load is a vector load\n\n");
+        free(v);
+        return;
+    }
+
+    // Pools: runs of entries with no gap between them, by address.
+    qsort(v, n, sizeof *v, lit_cmp_addr);
+    uint64_t pools = 0, bytes = 0, largest = 0, start = 0, end = 0;
+    uint64_t one = 0, two = 0, more = 0, misaligned = 0, across = 0;
+    uint64_t wide = 0;
+    struct { const char *name; uint64_t n; } secs[LIT_SECTIONS];
+    unsigned nsecs = 0;
+    uint64_t other_secs = 0;
+    for (size_t i = 0; i < n; i++) {
+        const lit_entry *e = v[i];
+        if (i == 0 || e->addr > end) {
+            if (i) {
+                bytes += end - start;
+                if (end - start > largest) largest = end - start;
+            }
+            pools++;
+            start = e->addr;
+            end = e->addr + e->size;
+        } else if (e->addr + e->size > end) {
+            end = e->addr + e->size;
+        }
+        if (e->loads == 1) one++;
+        else if (e->loads == 2) two++;
+        else more++;
+        if (e->size > 1) {
+            wide++;
+            if (e->addr % e->size) misaligned++;
+        }
+        if ((e->addr & ~63ull) != ((e->addr + e->size - 1) & ~63ull))
+            across++;
+        const char *name = e->section ? e->section : "?";
+        unsigned k = 0;
+        while (k < nsecs && strcmp(secs[k].name, name)) k++;
+        if (k < nsecs) secs[k].n++;
+        else if (nsecs < LIT_SECTIONS) {
+            secs[nsecs].name = name;
+            secs[nsecs++].n = 1;
+        } else {
+            other_secs++;
+        }
+    }
+    bytes += end - start;
+    if (end - start > largest) largest = end - start;
+    printf("  entries: %zu in %" PRIu64 " pools, %" PRIu64 " bytes, the "
+           "largest pool %" PRIu64 " bytes; in", n, pools, bytes, largest);
+    for (unsigned k = 0; k < nsecs; k++)
+        printf("%s %s %" PRIu64, k ? "," : "", secs[k].name, secs[k].n);
+    if (other_secs) printf(", elsewhere %" PRIu64, other_secs);
+    printf("\n  loads per entry: one %" PRIu64 ", two %" PRIu64 ", 3 or more %"
+           PRIu64 "\n", one, two, more);
+    printf("  alignment: %" PRIu64 " of %" PRIu64 " entries wider than a byte "
+           "not at a multiple of their size, %" PRIu64 " across a 64-byte "
+           "line\n", misaligned, wide, across);
+
+    if (l->ints)
+        printf("  li would build the integer loads' values in: one "
+               "instruction %" PRIu64 ", two %" PRIu64 ", three %" PRIu64
+               ", four %" PRIu64 ", five %" PRIu64 ", six or more %" PRIu64
+               "\n", l->li_n[0], l->li_n[1], l->li_n[2], l->li_n[3],
+               l->li_n[4], l->li_n[5]);
+    if (l->fzero + l->ffli + l->frest)
+        printf("  the floating-point loads: +0.0 %" PRIu64 " (fmv from x0), "
+               "fli %" PRIu64 " (Zfa), the rest %" PRIu64 "\n", l->fzero,
+               l->ffli, l->frest);
+
+    // Values, grouped by width and bits.
+    qsort(v, n, sizeof *v, lit_cmp_value);
+    lit_value_row *rows = malloc(n * sizeof *rows);
+    if (!rows) {
+        printf("  note: out of memory; the values are not reported\n\n");
+        free(v);
+        return;
+    }
+    size_t nrows = 0;
+    uint64_t repeats = 0, repeat_bytes = 0;
+    for (size_t i = 0; i < n; i++) {
+        const lit_entry *e = v[i];
+        if (i && v[i - 1]->size == e->size && v[i - 1]->bits == e->bits) {
+            lit_value_row *r = &rows[nrows - 1];
+            r->loads += e->loads;
+            r->entries++;
+            if (r->nsamples < LIT_SAMPLES) r->samples[r->nsamples++] = e->addr;
+            repeats++;
+            repeat_bytes += e->size;
+            continue;
+        }
+        lit_value_row *r = &rows[nrows++];
+        r->first = e;
+        r->loads = e->loads;
+        r->entries = 1;
+        r->samples[0] = e->addr;
+        r->nsamples = 1;
+    }
+    printf("  values: %zu distinct; %" PRIu64 " %s (%" PRIu64
+           " bytes) %s a value pooled elsewhere\n", nrows, repeats,
+           repeats == 1 ? "entry" : "entries", repeat_bytes,
+           repeats == 1 ? "repeats" : "repeat");
+    qsort(rows, nrows, sizeof *rows, lit_cmp_row);
+    printf("  most loaded values:\n       loads  entries  value\n");
+    size_t top = nrows < LIT_TOP ? nrows : LIT_TOP;
+    for (size_t i = 0; i < top; i++) {
+        printf("  %10zu %8zu  ", rows[i].loads, rows[i].entries);
+        lit_print_value(rows[i].first);
+        if (samples) {
+            printf("  at");
+            for (unsigned k = 0; k < rows[i].nsamples; k++)
+                printf(" 0x%" PRIx64, rows[i].samples[k]);
+        }
+        printf("\n");
+    }
+    if (nrows > top)
+        printf("    (%zu more distinct values)\n", nrows - top);
+    if (l->overflowed)
+        printf("  note: a table could not grow; the figures above are low\n");
+    printf("\n");
+    free(rows);
+    free(v);
+}
+
+size_t riscvlint_literals_loads(riscvlint_literals *l)
+{
+    if (!l) return 0;
+    lit_resolve(l);
+    return l->constant;
+}
+
+size_t riscvlint_literals_entries(riscvlint_literals *l)
+{
+    if (!l) return 0;
+    lit_resolve(l);
+    return l->ents_used;
+}
+
+bool riscvlint_literals_lookup(riscvlint_literals *l, uint64_t addr,
+                               size_t *loads, uint64_t *bits)
+{
+    if (!l) return false;
+    lit_resolve(l);
+    for (size_t i = 0; i < l->ents_cap; i++) {
+        const lit_entry *e = &l->ents[i];
+        if (!e->used || e->addr != addr) continue;
+        if (loads) *loads = e->loads;
+        if (bits) *bits = e->bits;
+        return true;
+    }
+    return false;
+}
+
 // ---- ISA census ----
 //
 // See riscvlint.h for what the census claims, where the profile rungs

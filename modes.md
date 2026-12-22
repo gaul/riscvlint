@@ -1,6 +1,6 @@
 # Census and audit modes
 
-The reports riscvlint makes besides the lint scan: four that
+The reports riscvlint makes besides the lint scan: five that
 replace or join it, and three audits that report review items rather
 than rewrites. The [README](README.md#checks) lists them.
 
@@ -463,6 +463,121 @@ apart needs dominance and liveness, which this does not have.
 `-v` adds up to four sample addresses per value, which is what checking
 one in a disassembler takes. `--json` describes the lint scan alone, so
 the combination is refused.
+
+## Literal pools (`-l`, `--literals`)
+
+`riscvlint -l` adds a report on the constants the code loads instead
+of building: armlint's `-l`, and the complement of
+[`-c`](#constant-chains--c---constants). RISC-V has no PC-relative
+load, so a literal is a load through a register holding an address the
+code fixed:
+
+* an `auipc`, the spelling of PIC and of the medany model;
+* a `lui` or `c.lui`, the absolute spelling of medlow;
+* either followed by `addi`, `c.addi` or `c.mv`;
+* gp, once the code is seen setting it with `auipc gp` + `addi gp,gp`,
+  as startup code does. The loads through gp are resolved after the
+  scan, since that code may come later in the file.
+
+The registers are followed within a straight line, as the chain scan
+follows them: a branch target, a call or a jump forgets them all, and
+any write forgets the register written.
+
+Whether the load reads a constant depends on where it lands. Only a
+non-writable section with contents holds one. The GOT holds addresses
+the loader filled, and anything else writable holds a variable; those
+loads are counted on the second line and set aside.
+
+```console
+$ ./riscvlint -l /usr/bin/ls     # Debian 13
+Literal pools in /usr/bin/ls: 25442 instructions, 28 constant loads (0.11%)
+  not constants: 290 read the GOT, 399 writable data, 0 no section
+  by form: lb 0, lbu 0, lh 0, lhu 0, lw 5, lwu 0, ld 16, flw 6, fld 1, vector 0
+  by base: auipc 28 (7 directly before the load), lui 0, gp 0
+  entries: 19 in 3 pools, 112 bytes, the largest pool 64 bytes; in .rodata 19
+  loads per entry: one 12, two 5, 3 or more 2
+  alignment: 0 of 19 entries wider than a byte not at a multiple of their size, 0 across a 64-byte line
+  li would build the integer loads' values in: one instruction 9, two 10, three 2, four 0, five 0, six or more 0
+  the floating-point loads: +0.0 0 (fmv from x0), fli 1 (Zfa), the rest 6
+  values: 15 distinct; 4 entries (24 bytes) repeat a value pooled elsewhere
+  most loaded values:
+       loads  entries  value
+           6        3  ld  0x0000000000000000
+           3        1  ld  0x4002400000000000
+   ...
+```
+
+* **by form**: the loads by instruction. A vector load is counted, but
+  its width is `vl`'s, so it makes no entry.
+* **by base**: what set the base register, and how many `auipc`s are
+  the instruction before their load. Cores that fuse the pair need it
+  adjacent.
+* **entries**: an entry is the bytes one or more loads read at one
+  address and width, and a pool is a run of entries with no gap
+  between them. The sections are where the entries are.
+* **alignment**: entries not at a multiple of their width, and those
+  across a 64-byte line.
+* **li would build**: for each integer load, the instructions `li`
+  needs for the value the load leaves in the register, under the
+  object's extensions. `auipc` + the load is two instructions and a
+  data access, so a value one or two instructions build is cheaper
+  built. What a longer one costs depends on the core; see below.
+* **the floating-point loads**: +0.0 is `fmv.d.x` from x0, and Zfa's
+  `fli` builds 32 values; the
+  [`fli` check](checks.md#floating-point-constant-fli-would-have-built)
+  reports those loads. The rest need an integer chain and an `fmv`.
+* **values**: entries are grouped by width and bits, so a value pooled
+  at two addresses is two entries and the second repeats the first.
+  `-v` adds the addresses of a value's first three entries.
+
+A load from read-only data is not always a pooled constant. The bytes
+of a `const` object the compiler could not fold read the same way, and
+once linked nothing tells the two apart. Both are values fixed when
+the file was linked, and the report counts both.
+
+| input (Debian 13 unless named) | instructions | constant loads | entries | `li` in 1-2 | `li` in 6+ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ls` | 25,442 | 28 | 19 | 19 | 0 |
+| `bash` | 212,861 | 130 | 114 | 130 | 0 |
+| `perl` | 441,077 | 352 | 142 | 67 | 155 |
+| `python3.13` | 966,017 | 740 | 562 | 652 | 88 |
+| `libc.so.6` | 303,521 | 461 | 209 | 243 | 36 |
+| `libcrypto.so.3` | 734,601 | 417 | 214 | 257 | 56 |
+| `mold` | 5,734,119 | 7,406 | 2,229 | 5,511 | 1,132 |
+| `rust-analyzer` | 6,639,241 | 453 | 132 | 447 | 0 |
+| `riscv64-linux-gnu-lto-dump-14` | 11,142,486 | 3,330 | 2,234 | 3,209 | 20 |
+| `libLLVM.so.19.1` | 15,445,137 | 6,177 | 773 | 497 | 5,240 |
+| Alpine 3.25 `busybox` | 209,010 | 73 | 39 | 0 | 6 |
+
+* `libLLVM` is the one that pools by policy. LLVM loads an integer
+  from the pool when building it would take more instructions than the
+  target's load latency plus one, so 5,240 of its 5,737 integer loads
+  are values of six or more instructions: hash multipliers such as `0xbf58476d1ce4e5b9` (1,062
+  loads) and `0x9ddfea08eb382d69`, and the magic numbers of division
+  by a constant, `0x0555555555555556` and its family.
+* The one- and two-instruction values are mostly bytes. `mold` loads
+  5,001 single characters of string literals with `lbu`, `'_'` 521
+  times from 185 entries, where `li` would build each; `bash` and
+  `rust-analyzer` do the same on a smaller scale.
+* GCC pools floating-point constants, and Zfa's `fli` would build 26
+  of `busybox`'s 65 and 70 of `libc`'s 153.
+* No input loads through gp. Debian and Alpine link PIE, where the
+  linker does not relax to gp.
+
+Whether a pooled 64-bit constant is the right choice was measured by
+pointer-chasing loads of 12-, 32- and 64-bit constants on a
+VisionFive 2 (U74), a SpacemiT K1 (X60) and a K3 (X100). Building a
+12- or 32-bit value inline never lost. A 64-bit value took about 4.9
+cycles to build on the in-order cores against about 1 for a `c.ld`
+from L1, but about 14 from L2 on the X60 and 25 to 70 from DRAM; the
+X100 hid everything but DRAM, at about 21. So a pool of 64-bit values
+pays while it stays in L1.
+
+`--json` describes the lint scan alone, so the combination is refused.
+Not covered: loads through a base set on another path, through a
+pointer loaded from the GOT, or through gp set by anything but
+`auipc` + `addi`; and in an unlinked object every address waits on a
+relocation, so its loads are counted as waiting on the linker.
 
 ## Audits (`-a`, `--enable`)
 

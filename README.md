@@ -91,7 +91,7 @@ what got written.
 
 </details>
 
-Besides the lint scan riscvlint makes four reports and three audits,
+Besides the lint scan riscvlint makes five reports and three audits,
 each described in [modes.md](modes.md):
 
 | Mode | Reports |
@@ -100,6 +100,7 @@ each described in [modes.md](modes.md):
 | [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, in what role and encoding width, and what the choice cost in compressed forms |
 | [`-u`, `--fusion`](modes.md#macro-op-fusion--u---fusion) | the adjacent pairs each fusing core would issue as one operation, and the pairs one rewrite from fusing |
 | [`-c`, `--constants`](modes.md#constant-chains--c---constants) | every constant the code materializes, by value and by the instructions it costs |
+| [`-l`, `--literals`](modes.md#literal-pools--l---literals) | the constants the code loads instead: their loads, entries and pools, and what `li` or `fli` would take to build them |
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm) | constants whose consumer has an immediate form the value misses |
 | [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
 | [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
@@ -206,7 +207,8 @@ objects and kernel images:
 Every option has a long name and a one-letter alias, and `riscvlint
 --help` prints the table. The letters shared with armlint and x86lint
 (`-v`, `-i`, `-c`, `-m`, `-a` and `--json`) mean the same thing in all
-three tools, `-r` the same as in x86lint, and so do their long names;
+three tools, `-r` the same as in x86lint and `-l` as in armlint, and so
+do their long names;
 both of them spell `--function` `-f`, which is why the fusion report is
 `-u`. A value follows its option as the next argument or joined with
 `=` (`--assume=rva23`), and options are read wherever they stand among
@@ -220,6 +222,7 @@ the files.
 | `-r`, `--registers` | a register census |
 | `-u`, `--fusion` | a macro-op fusion report in place of the lint scan |
 | `-c`, `--constants` | also report the constants the code builds, by cost |
+| `-l`, `--literals` | also report the constants the code loads, and their pools |
 | `--json` | the findings as a JSON document on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `zba`, `zbb`, `zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas` or `c`; `rva20`, `rva22` and `rva23` name a profile |
 | `--debug-dir DIR` | where separate debug files live, for a binary whose arch attributes are there (default `/usr/lib/debug`; empty for none) |

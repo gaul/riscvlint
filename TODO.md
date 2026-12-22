@@ -1339,6 +1339,25 @@ has.
 What the report did earn is the popcount candidate below, which it had
 first buried and then, once the recognizer was right, reopened.
 
+## Literal pools, as the `-l` report measures them  [implemented]
+
+Not a candidate check -- a report, armlint's `-l` ported; see
+[modes.md](modes.md#literal-pools--l---literals). Over Debian 13's
+binaries it found two populations a check could take up:
+
+* **A string literal's bytes loaded one at a time.** `mold` loads
+  5,001 single characters with `lbu` from `.rodata`, `'_'` 521 times
+  from 185 entries, and `bash` and `rust-analyzer` do the same on a
+  smaller scale. `li` builds each in one instruction where the load
+  takes `auipc` + `lbu` and a data access. Not yet traced to the
+  compiler pass that emits it.
+* **LLVM pooling 64-bit integers.** 5,240 of `libLLVM`'s 5,737
+  integer loads read a value `li` needs six or more instructions for,
+  which is LLVM's policy: pool when building takes more than the load
+  latency plus one. The literal-pool benchmark says that pays while the
+  pool stays in L1 and loses from L2 on the X60, so whether a check
+  should say anything depends on the core.
+
 ## Measured and rejected
 
 Worth recording so nobody re-derives them from intuition.

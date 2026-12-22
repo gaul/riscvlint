@@ -81,6 +81,11 @@ expect 2 -u "$WORK/does-not-exist"
 expect 0 -r "$WORK/dirty.o"
 expect 0 -i -r "$WORK/dirty.o"
 expect 2 -r "$WORK/does-not-exist"
+# The literal report rides along with the scan and changes nothing about
+# its status.
+expect 0 -l "$WORK/clean.o"
+expect 1 -l "$WORK/dirty.o"
+expect 0 -i -l "$WORK/dirty.o"
 # -q asks for the default and is kept only so the invocations that
 # passed it still work, so it must stay accepted.
 expect 1 -q "$WORK/dirty.o"
@@ -94,6 +99,7 @@ expect 0 --isa "$WORK/dirty.o"
 expect 0 --registers "$WORK/dirty.o"
 expect 0 --fusion "$WORK/dirty.o"
 expect 1 --constants "$WORK/dirty.o"
+expect 1 --literals "$WORK/dirty.o"
 expect 1 -m rva23 "$WORK/dirty.o"
 expect 1 --assume rva23 "$WORK/dirty.o"
 expect 1 --assume=rva23 "$WORK/dirty.o"
@@ -115,8 +121,8 @@ expect 2 -f "$WORK/dirty.o"
 expect 0 --help
 expect 0 -h
 missing=""
-for name in verbose quiet isa registers fusion constants json assume enable \
-            help; do
+for name in verbose quiet isa registers fusion constants literals json assume \
+            enable help; do
     "$ROOT/riscvlint" --help | grep -q -- "--$name" || missing="$missing --$name"
 done
 if [ -z "$missing" ]; then
