@@ -96,6 +96,8 @@ address, and the join worth making is an execution profile. How often a
 compiler emits a suboptimal encoding is a poor proxy for what it costs
 -- one inside a hot loop outweighs thousands in cold initialization
 code, and only a profile tells the two apart.
+[tools.md](tools.md#ranking-findings-by-a-profile) makes that join with
+`perf`.
 
 It is [x86lint's](https://github.com/gaul/x86lint) and armlint's shape,
 with the differences RISC-V forces. A finding spans a window of whole
@@ -294,8 +296,8 @@ reported as such rather than silently assumed permissive.
 `make test` runs the unit suite, `make integration-test` the snapshot
 fixtures under `fixtures/`, `make driver-test` the driver's exit
 statuses and verbosity default, `make json-test` the `--json` document,
-`make gopclntab-test` the Go function-table parser, and `make tools`
-the mining utilities. `scripts/check_table.py` regenerates
+`make gopclntab-test` the Go function-table parser, `make tools-test`
+the profile tools' self-tests, and `make tools` the mining utilities. `scripts/check_table.py` regenerates
 TODO.md's per-check table from a corpus scan, and `--check` makes it say
 whether the committed one is stale. Every shell suite exits 2 rather
 than 0 when it cannot find a clang that targets riscv64 -- and, for the

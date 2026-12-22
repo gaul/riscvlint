@@ -346,6 +346,7 @@ with `make tools`. [tools.md](tools.md) describes each, and the
 | `tblgen_probe`, `tblgen_audit.py` | the compressibility audit against LLVM's `CompressPat` records |
 | `rwfuzz` | runs each finding's rewrite natively against the original (`make rwfuzz-test`) |
 | `fusion_bench.py` | times the fusion pairs on a riscv64 host |
+| `perf2weights.py`, `weigh_findings.py` | rank the findings by a `perf` profile |
 | `fetch_corpus.py` | fetches the corpus |
 | `v8dump2elf.py`, `v8_*` | turn V8 code dumps into ELF objects and analyse the findings |
 | `smdump2elf.py`, `sm_*` | the same for SpiderMonkey |

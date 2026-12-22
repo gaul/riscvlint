@@ -107,6 +107,12 @@ tools/rwfuzz: tools/rwfuzz.c libriscvlint.a riscvlint.h
 	$(CC) $(CFLAGS) $(CAPSTONE_CFLAGS) -I. $< libriscvlint.a \
 		$(CAPSTONE_LIBS) -o $@
 
+# The self-tests of the profile tools (tools/perf2weights.py and
+# tools/weigh_findings.py), which need only python3.
+tools-test:
+	python3 tools/perf2weights.py --selftest
+	python3 tools/weigh_findings.py --selftest
+
 # The default goal: everything that ships, without running the suites.
 build: lib riscvlint
 
@@ -118,4 +124,4 @@ clean:
 		tools/rwfuzz *.o
 
 .PHONY: all build clean lib test integration-test integration-test-regen \
-	driver-test json-test gopclntab-test rwfuzz-test tools
+	driver-test json-test gopclntab-test rwfuzz-test tools tools-test

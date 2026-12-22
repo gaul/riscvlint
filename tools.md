@@ -179,6 +179,63 @@ the categories built around them have flagless replacements.
   `tools/v8_corpus_mine.py` mines V8's. It reads each blob's name with
   readelf, since llvm-objdump labels every blob of a part `<.text>`.
 
+## Ranking findings by a profile
+
+A count of findings says how often a compiler emits a shape, not how
+often the shape runs. Two tools weigh the findings by a `perf` profile
+instead, so that the checks worth a compiler patch come first. They are
+armlint's, for a binary on disk rather than a JIT's code.
+
+`tools/perf2weights.py` reads `perf script -F ip,dsoff` (perf 6.5 and
+later), which gives each sample's offset in the file it landed in
+whatever the load bias, and writes the samples per address of one ELF
+file, turning the offsets into the vaddrs riscvlint's `--json` uses
+through the program headers. `tools/weigh_findings.py` then sums, per
+check, the samples on the instructions its findings name:
+
+```console
+$ perf record -e cpu-clock:u -- python3 -c 'import json; [json.loads(json.dumps({"a":[i]*50,"b":str(i)})) for i in range(100000)]'
+$ perf script -F ip,dsoff > samples.txt
+$ tools/perf2weights.py /usr/bin/python3.13 samples.txt > python.weights
+86185 samples, 80598 (93.5%) in python3.13
+$ ./riscvlint --json /usr/bin/python3.13 > findings.json
+$ tools/weigh_findings.py findings.json python.weights
+565 samples on 4393 findings, 0.66% of 86185 (a sample under two findings counts twice)
+
+Optimization opportunities by samples:
+  samples  share  sampled   sites  check
+      213  0.25%        6     311  redundant sign or zero extension
+      112  0.13%        5     104  load of a value the register still holds
+       75  0.09%        3     591  constant re-materialization
+       56  0.06%        5    1537  instruction compressible to a base C form
+...
+```
+
+That is Debian 13's Python on cfarm95, in December 2026. Its cores
+take no overflow interrupt from `cycles`, which records nothing there,
+so the profile is the timer's `cpu-clock`. By count the list is led by
+the compressible instructions, with 1,537 findings; they are fourth
+here. Two `sext.w` in the interpreter hold 198 of the first line's
+213 samples. `--check TEXT` lists a check's hottest sites with their
+rewrites, which is where a patch starts:
+
+```console
+$ tools/weigh_findings.py findings.json python.weights --check 'sign or zero' --top 2
+...
+redundant sign or zero extension: 213 samples at 6 of 311 sites
+      122  <0x281666>: delete; a5 is already sext.w (2 bytes)
+             sext.w a5, a5
+       76  <0xa80ec>: mv a4, a5; a5 is already sext.w (4 -> 2 bytes)
+             sext.w a4, a5
+```
+
+A finding's weight is the samples on every instruction it names, so the
+column is an upper bound on what a rewrite touches, not the time it
+saves: a sample lands on the instruction waiting to retire, often the
+one after a slow load or a taken branch. A sample counts toward the ELF
+when its file has the ELF's name, or `--dso`'s when the profiled copy
+had another. `make tools-test` runs both tools' self-tests.
+
 ## Corpus
 
 The figures in TODO.md come from 108,165,211 instructions of riscv64

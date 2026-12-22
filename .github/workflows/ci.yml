@@ -55,6 +55,7 @@ jobs:
         run: >
           make CAPSTONE_PREFIX="$PWD/capstone"
           test integration-test driver-test json-test gopclntab-test
+          tools-test
 
   build-fedora:
     # Fedora 45 in a container -- a newer clang than Ubuntu's assembling
