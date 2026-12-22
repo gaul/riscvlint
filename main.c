@@ -1826,15 +1826,40 @@ static uint8_t *resolve_branches(const uint8_t *base, size_t map_len,
     return copy;
 }
 
+// The functions .eh_frame_hdr's search table lists: every function
+// with unwind information, which a stripped file keeps. Only the table
+// encoding linkers write, 4-byte offsets from the section's start, is
+// read.
+static void mark_unwind_starts(riscvlint_state *state, const uint8_t *base,
+                               size_t map_len, const Elf64_Ehdr *eh)
+{
+    const Elf64_Shdr *h = section_named(base, map_len, eh, ".eh_frame_hdr");
+    if (!h || h->sh_size < 12) return;
+    const uint8_t *p = base + h->sh_offset;
+    // version 1; eh_frame_ptr, fde_count and table encodings.
+    if (p[0] != 1 || (p[1] & 0x0f) != 0x0b || p[2] != 0x03 || p[3] != 0x3b)
+        return;
+    uint32_t count;
+    memcpy(&count, p + 8, 4);
+    if (count > (h->sh_size - 12) / 8) return;
+    for (uint32_t i = 0; i < count; i++) {
+        int32_t rel;
+        memcpy(&rel, p + 12 + 8 * (size_t)i, 4);
+        uint64_t v = h->sh_addr + (uint64_t)(int64_t)rel;
+        riscvlint_state_set_entries(state, &v, 1);
+    }
+}
+
 // Every defined function symbol's address, from .symtab and from
-// .dynsym, which is all a stripped shared object keeps, and Go's
-// function table.
+// .dynsym, which is all a stripped shared object keeps, Go's function
+// table, and the unwind tables.
 static void mark_function_starts(riscvlint_state *state, const uint8_t *base,
                                  size_t map_len, const Elf64_Ehdr *eh,
                                  const sym_index *syms)
 {
     for (size_t i = 0; i < syms->n; i++)
         riscvlint_state_set_entries(state, &syms->e[i].value, 1);
+    mark_unwind_starts(state, base, map_len, eh);
     const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
     for (unsigned i = 0; i < eh->e_shnum; i++) {
         if (sh[i].sh_type != SHT_DYNSYM ||
@@ -1869,10 +1894,10 @@ static void scan_section(csh handle, riscvlint_state *state,
         !riscvlint_state_set_section_data(state, handle, code, size, vaddr,
                                           data, ndata))
         return;
-    // Function starts, for the audit walks that must not run from one
-    // function into the next.
-    if (riscvlint_state_audits(state) & RISCVLINT_AUDIT_CORRECTNESS)
-        mark_function_starts(state, base, map_len, eh, syms);
+    // Function starts: the audit walks must not run from one function
+    // into the next, and the vector configuration dataflow knows
+    // nothing on entry to one.
+    mark_function_starts(state, base, map_len, eh, syms);
 
     // Relocations against this section make its call immediates
     // placeholders; collect them so the checks can skip those sites.

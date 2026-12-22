@@ -2039,3 +2039,87 @@ the canonical NaN x30, 2.0 x17, then a tail. Over the package corpus
 it reports 205, all in Go binaries, 1,672 bytes: Go's assembler too
 builds a floating-point constant in an integer register and moves it
 across.
+
+## vector configuration already in force
+
+A `vsetvli`, `vsetivli` or `vsetvl` that sets the vtype and vl every
+path to it already left, and writes x0, so nothing reads its result.
+The vtype must match whole, policy bits included. vl matches when the
+AVL is the same immediate, or the same unwritten register under the
+same SEW/LMUL ratio, or the vl the last `vsetvli` wrote to a register
+still holding it, since an AVL equal to vl gives vl back. The keep form
+`vsetvli zero,zero,vt` needs only the vtype.
+
+It is the one check here that runs a dataflow analysis rather than a
+scan. Each function, bounded by its symbol, the `.eh_frame_hdr` table
+and every call target, is split into blocks, and the configuration is
+met over every predecessor until nothing changes. A call or `ecall`
+leaves vl and vtype undefined, as the psABI allows, and so does a
+fault-only-first load for vl. A path ends at `unimp`: in a binary with
+neither symbols nor unwind tables, such as Chromium, the code after a
+trap is often another function, entered from elsewhere. A block entered from outside the
+function, or from nowhere the scan can see, starts undefined, and a
+function with an indirect jump is skipped whole, since its jump table
+is not read: 78% to 93% of each object's vector configurations are
+judged.
+
+Population: 16 in libQt6Core, every one GCC re-setting the 16-byte
+`QString` copy's `vsetivli zero,2,e64,m1` after a small diamond whose
+other arm is an `amoadd` reference count; 2 in each libLLVM, at a
+block reached only from a loop's exit, a block reached only by a
+branch, and a keep form inside a loop whose preheader set the same
+vtype; and 0 in the Rust binaries. LLVM's `RISCVInsertVSETVLI` already
+merges configurations over the CFG, which is why its residue is this
+small.
+
+What one costs, measured on the SpacemiT X60 (K1) in cycles per
+iteration of a loop of eight independent `vadd.vv`: 8.3 without, 26.3
+with a `vsetivli` before each, the same whether it changes the ratio,
+the vtype, vl or nothing at all -- the X60 does not short-cut a
+configuration already in force, and the keep form saves nothing. Eight
+`vsetivli` alone also take 26.3, about 3.3 each, so in vector code
+limited by throughput each one costs 2 to 3 cycles. Before a chain of
+dependent `vadd`s it costs nothing measurable, and among scalar
+instructions about one. The SpacemiT X100 (K3) halves that: 16 cycles
+for the same loop, 2 per `vsetivli` back to back, and about one among
+scalar instructions. The saving is the 4 bytes always and those cycles
+where vector issue is the bottleneck.
+
+## vector configuration a loop sets on every iteration
+
+A `vsetvli` inside a loop that sets on each iteration the configuration
+the previous one left, where the code entering the loop left another:
+setting it once before the loop removes one instruction per iteration.
+The test is the previous check's, run over the loop with the
+configuration on entry left out, so that only the loop's own back edges
+feed its header. A loop here is a header block and the blocks up to
+the last one branching back to it, entered from outside only at the
+header.
+
+Setting the configuration earlier changes what the first iteration
+sees before it reaches the `vsetvli`. A vector instruction, or a read of
+`vl` or `vtype`, there rules the loop out. So does an exit there,
+unless it leads, on every path the search follows, to a `vsetvli` that
+sets vl and vtype afresh, a call, or a return before anything vector
+reads them; an exit the bounded search cannot settle counts against
+it. Exits after the `vsetvli` see the same configuration either way.
+
+Population: 78 in bat, 80 in fd, 57 in hyperfine, 16 in ripgrep, 99 in
+coreutils and 19 in its libstdbuf, 403 in ubuntu-libllvm22 and 270 in
+libllvm20, and 0 in libQt6Core. 889 of the 1,022 set a fixed 16- or 32-byte
+configuration -- `vsetivli zero,2,e64,m1`, `4,e64,m2` or `16,e8,m1` --
+the shape of LLVM copying a small struct, `vle64` + `vse64`, inside a
+loop whose preheader runs another vector operation: the configuration
+on entry differs, so `RISCVInsertVSETVLI` places the `vsetivli` at the
+copy. Clang trunk still does it in an insertion sort of 32-byte
+elements: the element held across the inner loop is loaded at
+`vsetivli zero,3,e64,m2`, and the inner loop's 32-byte move sets
+`4,e64,m2` on every iteration. GCC 16 copies 16 bytes with `ld`/`sd`.
+
+On the K1, a 16-byte copy costs 6.2 cycles as `vsetivli` + `vle64` +
+`vse64`, 5.2 without the `vsetivli`, and 4.2 as two `ld`/`sd` pairs, so
+hoisting recovers half of the vector copy's cost over scalar. On the
+X100 it recovers nothing -- 5.6 cycles with the `vsetivli` and 5.7
+without -- while the scalar copy takes 2.0, and reading back with `ld`
+what `vse64` just stored costs 20 cycles against 3: there the
+configuration is not the expense, the vector copy is.

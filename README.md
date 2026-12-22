@@ -88,6 +88,8 @@ what got written.
 | [the twelve-instruction SWAR population count](checks.md#a-bit-count-spelled-out-longhand) | `cpop` (Zbb) |
 | [`auipc` + `fld`/`flw` of a pooled constant](checks.md#floating-point-constant-fli-would-have-built) | `fli.d`/`fli.s` (Zfa) |
 | [`li` chain + `fmv.d.x`/`fmv.w.x`](checks.md#floating-point-constant-built-through-an-integer-register) | `fli.d`/`fli.s` (Zfa) |
+| [`vsetvli` that sets the vtype and vl every path left](checks.md#vector-configuration-already-in-force) | delete |
+| [`vsetvli` in a loop that sets what the last iteration left](checks.md#vector-configuration-a-loop-sets-on-every-iteration) | the same `vsetvli` once, before the loop |
 
 </details>
 

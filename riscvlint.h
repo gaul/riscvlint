@@ -1883,10 +1883,33 @@ bool check_call_clobber_read(riscvlint_state *state, const cs_insn *insn,
 bool check_frame_at_return(riscvlint_state *state, const cs_insn *insn,
                            riscvlint_finding *finding);
 
-// Marks where functions start, from the symbol table, so that the
-// correctness audit's walks end there: a call that does not return is
-// followed by the next function, which nothing in the section need
-// branch to. Call after riscvlint_state_set_section; calls accumulate.
+// A vsetvli or vsetivli that sets the vtype and vl every path to it
+// already left: delete it. A forward dataflow over each region between
+// function starts tracks the vtype and the registers that, as AVL, give
+// the same vl back -- the AVL that set it, unchanged since, or a
+// register vl was written to. A call, a vsetvl, a fault-only-first
+// load or a side entry it cannot name loses what it knew, and a
+// function with a jump through a register is skipped. Reported only
+// where rd is x0, so nothing reads what it writes.
+bool check_vset_in_force(riscvlint_state *state, const cs_insn *insn,
+                         riscvlint_finding *finding);
+
+// A vsetvli inside a loop that is in force when only the loop's back
+// edges feed its header, but not on entry: each iteration sets what the
+// last one left, and once before the loop would do. Not reported where
+// the first iteration would notice -- a vector instruction, a read of
+// vl or vtype, or an exit to code that reads them, before the vsetvli
+// -- nor where it is in force on every path, which check_vset_in_force
+// reports.
+bool check_vset_loop_invariant(riscvlint_state *state, const cs_insn *insn,
+                               riscvlint_finding *finding);
+
+// Marks where functions start, from the symbol table and the unwind
+// tables, so that the correctness audit's walks end there -- a call
+// that does not return is followed by the next function, which nothing
+// in the section need branch to -- and the vector configuration
+// dataflow starts from nothing known there. Call after
+// riscvlint_state_set_section; calls accumulate.
 void riscvlint_state_set_entries(riscvlint_state *state,
                                  const uint64_t *addrs, size_t count);
 

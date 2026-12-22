@@ -35,7 +35,7 @@ records where a first figure was wrong and why.
 
 ## Findings by check
 
-Of the fifty-six checks, the table lists the forty-seven that report
+Of the fifty-eight checks, the table lists the forty-nine that report
 something over the corpus. Twelve of those -- the jump pair, the
 constant chain, the no-op, the push run, the zero store, the zero
 branch, the andi pair, the max clamp, the immediate operand, the mask,
@@ -109,6 +109,7 @@ the row where no finding does and the arithmetic is uniform instead.
 | [conditional branch whose operands fix its outcome](checks.md#conditional-branch-whose-operands-fix-its-outcome) | 1,460 | 19 | 23 | 1,502 | 4,028 | all |
 | [mask loaded for a zero extension](checks.md#mask-loaded-for-a-zero-extension) | 589 | 0 | 808 | 1,397 | 4,280 | all |
 | [bit-cast routed through a frame slot](checks.md#bit-cast-routed-through-a-frame-slot) | 1,149 | 0 | 10 | 1,159 | 0 | all |
+| [vector configuration a loop sets on every iteration](checks.md#vector-configuration-a-loop-sets-on-every-iteration) | 673 | 349 | 0 | 1,022 | 0 | 0 |
 | [zero loaded for a store](checks.md#zero-loaded-for-a-store) | 8 | 0 | 944 | 952 | 2,192 | all |
 | [move or zeroing spelled other than mv or li](checks.md#move-or-zeroing-spelled-other-than-mv-or-li) | 799 | 23 | 12 | 834 | 1,652 | all |
 | [li + mul foldable to shNadd](checks.md#li--mul-foldable-to-shnadd) | 0 | 0 | 416 | 416 | 1,046 | all |
@@ -116,11 +117,12 @@ the row where no finding does and the arithmetic is uniform instead.
 | [floating-point constant built through an integer register](checks.md#floating-point-constant-built-through-an-integer-register) | 0 | 0 | 205 | 205 | 1,672 | all |
 | [and/or/xor constant whose complement builds shorter](checks.md#andorxor-constant-whose-complement-builds-shorter) | 74 | 7 | 58 | 139 | 132 | all |
 | [floating-point constant fli would have built](checks.md#floating-point-constant-fli-would-have-built) | 0 | 0 | 120 | 120 | 480 | all |
+| [vector configuration already in force](checks.md#vector-configuration-already-in-force) | 20 | 0 | 0 | 20 | 80 | all |
 | [release followed by a reservation](checks.md#release-followed-by-a-reservation) | 12 | 0 | 0 | 12 | 42 | all |
 | [pushes one stack adjustment would do](checks.md#pushes-one-stack-adjustment-would-do) | 0 | 0 | 12 | 12 | 28 | all |
 | [zero loaded for an equality branch](checks.md#zero-loaded-for-an-equality-branch) | 9 | 0 | 0 | 9 | 24 | all |
 | [slli + srli foldable to andi](checks.md#slli--srli-foldable-to-andi) | 0 | 1 | 0 | 1 | 4 | all |
-| **total** | **583,669** | **197,901** | **3,147,891** | **3,929,461** | **8,911,034** | |
+| **total** | **584,362** | **198,250** | **3,147,891** | **3,930,503** | **8,911,114** | |
 
 Do not read the total row as a result. One row is 76% of it, and that
 row is Go's assembler declining to select RVC at all, which is a
@@ -2631,7 +2633,7 @@ hand, so the 9,988 above stays the miner's figure.
 
 # Remaining candidates
 
-None. Fifty-six checks, the two audits of entry 53 and the LR/SC audit
+None. Fifty-eight checks, the two audits of entry 53 and the LR/SC audit
 are implemented,
 36 to 47 being the twelve from the JetStream corpus above, 48 to 52
 the five from the SpiderMonkey corpus, 54 a SpiderMonkey patch's, 55 a

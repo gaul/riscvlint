@@ -6283,6 +6283,80 @@ static void test_zero_eq_branch(csh handle)
                     NULL) == 0);
 }
 
+// check_vset_in_force and check_vset_loop_invariant: the vector
+// configuration dataflow.
+static void test_vset(csh handle)
+{
+    riscvlint_finding f;
+
+    // Set, a diamond whose arm only counts a reference, and set again.
+    static const uint8_t join[] = {
+        0x57, 0x70, 0x81, 0xcd,     // vsetivli zero,2,e64,m1,ta,ma
+        0x07, 0xf4, 0x05, 0x02,     // vle64.v v8,(a1)
+        0x01, 0xc6,                 // beqz a2,.L
+        0x85, 0x46,                 // li a3,1
+        0x2f, 0x20, 0xd6, 0x06,     // amoadd.w.aqrl zero,a3,(a2)
+        0x57, 0x70, 0x81, 0xcd,     // .L: vsetivli zero,2,e64,m1,ta,ma
+        0x27, 0x74, 0x05, 0x02,     // vse64.v v8,(a0)
+        0x82, 0x80,                 // ret
+    };
+    CHECK(run_window(handle, check_vset_in_force, join, sizeof join, 0x1000,
+                     &f) == 1);
+    CHECK(f.address == 0x1010 && f.insn_count == 1);
+    CHECK(strcmp(f.title, "vector configuration already in force") == 0);
+    CHECK(strcmp(f.replacement, "delete; every path here leaves e64, m1, "
+                                "ta, ma and this vl (4 bytes)") == 0);
+    CHECK(run_window(handle, check_vset_loop_invariant, join, sizeof join,
+                     0x1000, NULL) == 0);
+
+    // The arm sets another configuration.
+    static const uint8_t arm[] = {
+        0x57, 0x70, 0x81, 0xcd, 0x07, 0xf4, 0x05, 0x02,
+        0x01, 0xc6,                 // beqz a2,.L
+        0x85, 0x46,                 // li a3,1
+        0x57, 0x70, 0x08, 0xcc,     // vsetivli zero,16,e8,m1,ta,ma
+        0x57, 0x70, 0x81, 0xcd,     // .L: vsetivli zero,2,e64,m1,ta,ma
+        0x27, 0x74, 0x05, 0x02, 0x82, 0x80,
+    };
+    CHECK(run_window(handle, check_vset_in_force, arm, sizeof arm, 0x1000,
+                     NULL) == 0);
+
+    // A loop that sets e8 each time round, entered with e64.
+    static const uint8_t loop[] = {
+        0x57, 0x70, 0x81, 0xcd,     // vsetivli zero,2,e64,m1,ta,ma
+        0x27, 0x74, 0x05, 0x02,     // vse64.v v8,(a0)
+        0x57, 0x70, 0x08, 0xcc,     // .L: vsetivli zero,16,e8,m1,ta,ma
+        0x87, 0x84, 0x05, 0x02,     // vle8.v v9,(a1)
+        0xa7, 0x04, 0x05, 0x02,     // vse8.v v9,(a0)
+        0xc1, 0x05,                 // addi a1,a1,16
+        0x7d, 0x16,                 // addi a2,a2,-1
+        0x65, 0xfa,                 // bnez a2,.L
+        0x82, 0x80,                 // ret
+    };
+    CHECK(run_window(handle, check_vset_loop_invariant, loop, sizeof loop,
+                     0x1000, &f) == 1);
+    CHECK(f.address == 0x1008 && f.insn_count == 1);
+    CHECK(strcmp(f.title,
+                 "vector configuration a loop sets on every iteration") == 0);
+    CHECK(strcmp(f.replacement,
+                 "set e8, m1, ta, ma once, before the loop") == 0);
+    CHECK(run_window(handle, check_vset_in_force, loop, sizeof loop, 0x1000,
+                     NULL) == 0);
+
+    // A store ahead of it in the loop runs under e64 the first time.
+    static const uint8_t before[] = {
+        0x57, 0x70, 0x81, 0xcd,     // vsetivli zero,2,e64,m1,ta,ma
+        0x07, 0xf4, 0x05, 0x02,     // vle64.v v8,(a1)
+        0xa7, 0x04, 0x05, 0x02,     // .L: vse8.v v9,(a0)
+        0x57, 0x70, 0x08, 0xcc,     // vsetivli zero,16,e8,m1,ta,ma
+        0x7d, 0x16,                 // addi a2,a2,-1
+        0x7d, 0xfa,                 // bnez a2,.L
+        0x82, 0x80,                 // ret
+    };
+    CHECK(run_window(handle, check_vset_loop_invariant, before,
+                     sizeof before, 0x1000, NULL) == 0);
+}
+
 // check_const_eq_to_addi: li + beq/bne with both registers dead, which
 // c.addi + c.beqz/c.bnez does in four bytes.
 static void test_const_eq_to_addi(csh handle)
@@ -8104,6 +8178,7 @@ int main(void)
     test_zero_for_store(handle);
     test_zero_eq_branch(handle);
     test_const_eq_to_addi(handle);
+    test_vset(handle);
     test_slli_srli_to_andi(handle);
     test_branch_to_minmax(handle);
     test_const_for_imm(handle);

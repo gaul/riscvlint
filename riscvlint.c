@@ -1345,6 +1345,10 @@ struct riscvlint_state {
     // kept, so a walk reaching a site cannot know where it goes.
     uint8_t *toggles;
     uint8_t *entries;   // function starts, one bit per 2-byte unit; or NULL
+    // check_vset_in_force's dataflow, run once per section on first use:
+    // the vsetvli it found redundant, and loop-invariant.
+    bool vcfg_done;
+    uint8_t *vcfg_same, *vcfg_hoist;
     struct rvl_edge { uint64_t site, target; } *edges;
     size_t nedges;
     bool edges_lost;
@@ -1487,6 +1491,8 @@ void riscvlint_state_destroy(riscvlint_state *state)
     free(state->data);
     free(state->toggles);
     free(state->entries);
+    free(state->vcfg_same);
+    free(state->vcfg_hoist);
     free(state->edges);
     free(state->starts);
     free(state->nonjump);
@@ -1619,9 +1625,13 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
     free(state->data);
     free(state->toggles);
     free(state->entries);
+    free(state->vcfg_same);
+    free(state->vcfg_hoist);
     free(state->starts);
     free(state->nonjump);
     state->entries = NULL;
+    state->vcfg_same = state->vcfg_hoist = NULL;
+    state->vcfg_done = false;
     state->targets = NULL;
     state->relocs = NULL;
     state->data = NULL;
@@ -9577,6 +9587,771 @@ bool check_frame_at_return(riscvlint_state *state, const cs_insn *insn,
     return false;
 }
 
+// ---- vector configuration (vsetvli) ----
+
+// A forward dataflow over each region between function starts: which
+// vtype is in force, and which registers -- the AVL a vsetvli read, or
+// the vl it wrote -- would give the same vl again. A vsetvli that sets
+// what every path already left is one the compiler's own pass, LLVM's
+// RISCVInsertVSETVLI or GCC's vsetvl pass, could have dropped.
+
+// Instructions in a region the dataflow takes on, and passes before it
+// gives one up: a stripped object without .eh_frame_hdr can make a whole
+// section one region.
+#define VCFG_REGION_MAX 262144
+#define VCFG_PASSES 64
+
+enum { VSET_VLI = 1, VSET_IVLI, VSET_VL };
+
+// vsetvli, vsetivli or vsetvl: rd, rs1 (vsetivli's AVL itself), and
+// vtypei, which vsetvl takes from a register instead.
+static int rv_decode_vset(uint32_t w, unsigned size, unsigned *rd,
+                          unsigned *avl, unsigned *vtype)
+{
+    if (size != 4 || RV_OPCODE(w) != 0x57u || ((w >> 12) & 7u) != 7u)
+        return 0;
+    *rd = (w >> 7) & 0x1fu;
+    *avl = (w >> 15) & 0x1fu;
+    *vtype = 0;
+    if (!(w >> 31)) {
+        *vtype = (w >> 20) & 0x7ffu;
+        return VSET_VLI;
+    }
+    if ((w >> 30) == 3u) {
+        *vtype = (w >> 20) & 0x3ffu;
+        return VSET_IVLI;
+    }
+    return (w >> 25) == 0x40u ? VSET_VL : 0;
+}
+
+// A fault-only-first load, vle<eew>ff.v, which may shorten vl.
+static bool rv_is_vle_ff(uint32_t w, unsigned size)
+{
+    if (size != 4 || RV_OPCODE(w) != 0x07u) return false;
+    unsigned width = (w >> 12) & 7u;
+    if (width != 0 && width < 5) return false;          // scalar FP loads
+    return ((w >> 26) & 3u) == 0 && ((w >> 20) & 0x1fu) == 0x10u;
+}
+
+// log2(SEW/LMUL), which with VLEN fixes VLMAX; VCFG_VILL for a vtype
+// that sets vill or that this reading does not follow.
+#define VCFG_VILL (-128)
+static int vtype_ratio(unsigned vt)
+{
+    unsigned sew = (vt >> 3) & 7u, lmul = vt & 7u;
+    if (sew > 3 || lmul == 4 || (vt >> 8)) return VCFG_VILL;
+    int l = lmul < 4 ? (int)lmul : (int)lmul - 8;
+    return 3 + (int)sew - l;
+}
+
+static void vtype_text(unsigned vt, char *buf, size_t n)
+{
+    static const char *const lmul[] = {"m1", "m2", "m4", "m8", "?",
+                                       "mf8", "mf4", "mf2"};
+    snprintf(buf, n, "e%u, %s, %s, %s", 8u << ((vt >> 3) & 3u),
+             lmul[vt & 7u], (vt >> 6) & 1u ? "ta" : "tu",
+             (vt >> 7) & 1u ? "ma" : "mu");
+}
+
+// What a path knows on arrival. `regs` are the integer registers that,
+// as a vsetvli's AVL under the same ratio, give back the vl in force:
+// the AVL that set it, unchanged since, or a register it wrote vl to.
+typedef struct {
+    bool reached;
+    bool vt_known, ratio_known, imm_known, vlmax;
+    uint8_t imm;
+    int8_t ratio;
+    uint16_t vtype;
+    uint32_t regs;
+} vcfg_state;
+
+static const vcfg_state VCFG_BOTTOM = {.reached = true};
+
+static bool vcfg_eq(const vcfg_state *a, const vcfg_state *b)
+{
+    return a->reached == b->reached && a->vt_known == b->vt_known &&
+           a->ratio_known == b->ratio_known && a->imm_known == b->imm_known &&
+           a->vlmax == b->vlmax && a->imm == b->imm && a->ratio == b->ratio &&
+           a->vtype == b->vtype && a->regs == b->regs;
+}
+
+static vcfg_state vcfg_meet(vcfg_state a, vcfg_state b)
+{
+    if (!a.reached) return b;
+    if (!b.reached) return a;
+    vcfg_state r = VCFG_BOTTOM;
+    if (a.vt_known && b.vt_known && a.vtype == b.vtype) {
+        r.vt_known = true;
+        r.vtype = a.vtype;
+    }
+    if (!a.ratio_known || !b.ratio_known || a.ratio != b.ratio) return r;
+    r.ratio_known = true;
+    r.ratio = a.ratio;
+    r.regs = a.regs & b.regs;
+    if (a.imm_known && b.imm_known && a.imm == b.imm) {
+        r.imm_known = true;
+        r.imm = a.imm;
+    }
+    r.vlmax = a.vlmax && b.vlmax;
+    return r;
+}
+
+// One instruction's effect, worked out once per region.
+enum { VOP_PLAIN, VOP_VSET, VOP_VL_LOST, VOP_ALL_LOST };
+typedef struct {
+    uint64_t addr;
+    uint32_t kill;      // integer registers it may write
+    uint16_t vtype;
+    uint8_t op, form, rd, avl, len;
+    uint8_t flow;       // VFLOW_*
+    bool vuse;          // a vector instruction, which reads vl or vtype
+    uint64_t target;    // for VFLOW_BRANCH and VFLOW_JUMP, or 0
+} vcfg_op;
+
+enum { VFLOW_NEXT, VFLOW_BRANCH, VFLOW_JUMP, VFLOW_END, VFLOW_INDIRECT };
+
+// Whether the vsetvli `op` would set what `s` already holds, vtype
+// and vl both, writing no register.
+static bool vcfg_in_force(const vcfg_state *s, const vcfg_op *op)
+{
+    if (!s->reached || op->op != VOP_VSET || op->form == VSET_VL ||
+        op->rd != 0 || !s->vt_known || s->vtype != op->vtype)
+        return false;
+    if (op->form == VSET_VLI && op->avl == 0) return true;   // keeps vl
+    if (!s->ratio_known || s->ratio != vtype_ratio(op->vtype)) return false;
+    if (op->form == VSET_IVLI) return s->imm_known && s->imm == op->avl;
+    return (s->regs >> op->avl) & 1u;
+}
+
+static void vcfg_step(riscvlint_state *state, vcfg_state *s,
+                      const vcfg_op *op, bool judge)
+{
+    if (op->op == VOP_ALL_LOST) {
+        *s = VCFG_BOTTOM;
+        return;
+    }
+    if (op->op == VOP_VL_LOST) {
+        s->regs = 0;
+        s->imm_known = s->vlmax = false;
+        s->regs &= ~op->kill;
+        return;
+    }
+    if (op->op == VOP_PLAIN) {
+        s->regs &= ~op->kill;
+        return;
+    }
+    unsigned vt = op->vtype, rd = op->rd, avl = op->avl;
+    int ratio = vtype_ratio(vt);
+    if (op->form == VSET_VL || ratio == VCFG_VILL) {
+        *s = VCFG_BOTTOM;
+        return;
+    }
+    bool keep = op->form == VSET_VLI && rd == 0 && avl == 0;
+    if (judge && vcfg_in_force(s, op))
+        bit_set(state->vcfg_same, (size_t)(op->addr - state->vaddr) / 2);
+    if (keep) {
+        if (!s->ratio_known || s->ratio != ratio) {
+            *s = VCFG_BOTTOM;
+            s->ratio_known = true;
+            s->ratio = (int8_t)ratio;
+        }
+        s->vt_known = true;
+        s->vtype = (uint16_t)vt;
+        return;
+    }
+    vcfg_state n = VCFG_BOTTOM;
+    n.vt_known = n.ratio_known = true;
+    n.vtype = (uint16_t)vt;
+    n.ratio = (int8_t)ratio;
+    if (op->form == VSET_IVLI) {
+        n.imm_known = true;
+        n.imm = (uint8_t)avl;
+    } else if (avl == 0) {
+        n.vlmax = true;
+    } else {
+        n.regs = 1u << avl;
+    }
+    if (rd) n.regs = (n.regs & ~(1u << rd)) | 1u << rd;
+    *s = n;
+}
+
+// The registers an instruction may write, from capstone and from the
+// encoding's rd field both: a register wrongly thought written costs a
+// finding, one wrongly thought kept would make one.
+static uint32_t vcfg_kill(uint32_t w, unsigned len, const rvl_dec *d)
+{
+    uint32_t k = (uint32_t)d->writes;
+    if (len == 4) {
+        unsigned op = RV_OPCODE(w), rd = (w >> 7) & 0x1fu;
+        if (op != 0x23u && op != 0x27u && op != 0x63u) k |= 1u << rd;
+    } else {
+        for (unsigned r = 1; r < 32; r++)
+            if (rv_may_name(w, len, r)) k |= 1u << r;
+    }
+    return k & ~1u;
+}
+
+typedef struct { uint64_t target, site; } vcfg_edge;
+
+static int vcfg_edge_cmp(const void *a, const void *b)
+{
+    const vcfg_edge *x = a, *y = b;
+    if (x->target != y->target) return x->target < y->target ? -1 : 1;
+    return (x->site > y->site) - (x->site < y->site);
+}
+
+// Where control goes after the instruction at `a`, from its encoding.
+// `prev` is the instruction before it, for `auipc` + `jr`.
+static int vcfg_flow(const riscvlint_state *state, uint64_t a, uint32_t w,
+                     unsigned len, uint64_t prev, uint64_t *target,
+                     bool *call)
+{
+    unsigned rd, rs1, rs2, f3;
+    int64_t off;
+    *target = 0;
+    *call = false;
+    if (rv_decode_cond_branch(w, len, &rs1, &rs2, &f3, &off)) {
+        *target = a + (uint64_t)off;
+        return VFLOW_BRANCH;
+    }
+    if (rv_decode_jump(w, len, &rd, &off)) {
+        *target = a + (uint64_t)off;
+        if (rd) {
+            *call = true;
+            return VFLOW_NEXT;
+        }
+        return VFLOW_JUMP;
+    }
+    bool jalr = false;
+    int64_t lo = 0;
+    if (len == 4 && rv_decode_jalr(w, &rd, &rs1, &lo)) {
+        jalr = true;
+    } else if (len == 2 && (w & 0xe003u) == 0x8002u &&
+               ((w >> 2) & 0x1fu) == 0 && ((w >> 7) & 0x1fu) != 0) {
+        jalr = true;                                    // c.jr, c.jalr
+        rd = (w >> 12) & 1u;
+        rs1 = (w >> 7) & 0x1fu;
+    }
+    if (!jalr) return VFLOW_NEXT;
+    // `auipc rs1` just before: the target is known.
+    uint32_t pw;
+    unsigned ard;
+    int64_t hi;
+    bool known = prev && prev + 4 == a &&
+                 riscvlint_word_at(state, prev, &pw) &&
+                 rv_decode_auipc(pw, &ard, &hi) && ard == rs1 &&
+                 !riscvlint_is_relocated(state, prev);
+    if (known) *target = (prev + (uint64_t)(hi + lo)) & ~(uint64_t)1;
+    if (rd) {
+        *call = true;
+        return VFLOW_NEXT;
+    }
+    if (known) return VFLOW_JUMP;
+    if (rs1 == 1) return VFLOW_END;                     // ret
+    return VFLOW_INDIRECT;
+}
+
+// Whether nothing reads the configuration on any path from op `i`
+// before something sets it whole, calls, or returns: a bounded search,
+// which answers false where it runs out.
+static bool vcfg_dead_from(const vcfg_op *ops, size_t n, size_t i)
+{
+    size_t stack[16], sp = 0, budget = 128;
+    stack[sp++] = i;
+    while (sp) {
+        size_t k = stack[--sp];
+        for (;;) {
+            if (k >= n || budget-- == 0) return false;
+            const vcfg_op *o = &ops[k];
+            if (o->op == VOP_VSET && o->form != VSET_VL &&
+                !(o->form == VSET_VLI && o->rd == 0 && o->avl == 0))
+                break;
+            if (o->op == VOP_ALL_LOST && o->flow == VFLOW_NEXT) break;
+            if (o->vuse || (o->op == VOP_VSET)) return false;
+            if (o->flow == VFLOW_END) break;
+            if (o->flow == VFLOW_INDIRECT) return false;
+            if (o->flow == VFLOW_JUMP || o->flow == VFLOW_BRANCH) {
+                // A target outside the region: a tail call leaves the
+                // configuration to a callee that sets its own; anything
+                // else is not followed.
+                size_t l = 0, h = n;
+                while (l < h) {
+                    size_t m = (l + h) / 2;
+                    if (ops[m].addr < o->target) l = m + 1;
+                    else h = m;
+                }
+                bool inside = l < n && ops[l].addr == o->target;
+                if (o->flow == VFLOW_JUMP) {
+                    if (!inside) break;
+                    k = l;
+                    continue;
+                }
+                if (!inside || sp == 16) return false;
+                stack[sp++] = l;
+            }
+            if (k + 1 >= n || ops[k].addr + ops[k].len != ops[k + 1].addr)
+                return false;
+            k++;
+        }
+    }
+    return true;
+}
+
+// Loops, from back edges in address order: blocks h..l where l, at or
+// after h, branches to h, and nothing outside enters anywhere but h. A
+// vsetvli in force when h is fed only by the loop's own back edges,
+// and not in force on every path, sets on each iteration what the last
+// one left. Reported where the configuration is dead on every exit, so
+// that setting it once on entry changes nothing after the loop.
+static void vcfg_loops(riscvlint_state *state, const vcfg_op *ops, size_t n,
+                       const size_t *bstart, size_t nb, const size_t *pstart,
+                       const size_t *preds, const bool *entry,
+                       const vcfg_state *in)
+{
+    vcfg_state *rin = calloc(nb, sizeof *rin), *rout = calloc(nb, sizeof *rout);
+    if (!rin || !rout) goto out;
+    for (size_t h = 0; h < nb; h++) {
+        size_t l = h;
+        bool back = false;
+        for (size_t p = pstart[h]; p < pstart[h + 1]; p++)
+            if (preds[p] >= h) {
+                back = true;
+                if (preds[p] > l) l = preds[p];
+            }
+        if (!back || entry[h]) continue;
+        bool ok = true;
+        for (size_t b = h + 1; b <= l && ok; b++) {
+            if (entry[b]) ok = false;
+            for (size_t p = pstart[b]; p < pstart[b + 1] && ok; p++)
+                if (preds[p] < h || preds[p] > l) ok = false;
+        }
+        if (!ok) continue;
+        for (size_t b = h; b <= l; b++) rin[b] = rout[b] = (vcfg_state){0};
+        bool settled = false;
+        for (int pass = 0; pass < VCFG_PASSES && !settled; pass++) {
+            settled = true;
+            for (size_t b = h; b <= l; b++) {
+                vcfg_state st = {0};
+                for (size_t p = pstart[b]; p < pstart[b + 1]; p++)
+                    if (preds[p] >= h && preds[p] <= l)
+                        st = vcfg_meet(st, rout[preds[p]]);
+                rin[b] = st;
+                for (size_t i = bstart[b]; i < bstart[b + 1]; i++)
+                    vcfg_step(state, &st, &ops[i], false);
+                if (!vcfg_eq(&st, &rout[b])) {
+                    rout[b] = st;
+                    settled = false;
+                }
+            }
+        }
+        if (!settled) continue;
+        // The exits: every transfer out of h..l, and falling out of l.
+        // One that leaves the same configuration whether or not the
+        // loop was entered with it, as any the vsetvli dominates does,
+        // is unchanged by hoisting.
+        for (size_t b = h; b <= l && ok; b++) {
+            const vcfg_op *last = &ops[bstart[b + 1] - 1];
+            vcfg_state r = rin[b], f = in[b];
+            for (size_t i = bstart[b]; i < bstart[b + 1]; i++) {
+                vcfg_step(state, &r, &ops[i], false);
+                vcfg_step(state, &f, &ops[i], false);
+            }
+            if (vcfg_eq(&r, &f)) continue;
+            uint64_t lo_a = ops[bstart[h]].addr, hi_a = ops[bstart[l + 1] - 1].addr;
+            if ((last->flow == VFLOW_BRANCH || last->flow == VFLOW_JUMP) &&
+                (last->target < lo_a || last->target > hi_a)) {
+                size_t k = 0, hh = n;
+                while (k < hh) {
+                    size_t m = (k + hh) / 2;
+                    if (ops[m].addr < last->target) k = m + 1;
+                    else hh = m;
+                }
+                if (k < n && ops[k].addr == last->target) {
+                    if (!vcfg_dead_from(ops, n, k)) ok = false;
+                } else if (last->flow == VFLOW_BRANCH) {
+                    ok = false;
+                }
+            }
+            if (b == l && (last->flow == VFLOW_NEXT ||
+                           last->flow == VFLOW_BRANCH) &&
+                !vcfg_dead_from(ops, n, bstart[l + 1]))
+                ok = false;
+        }
+        if (!ok) continue;
+        // A vector instruction that the first iteration runs under the
+        // entry configuration and later ones under the loop's would see
+        // the hoisted one instead.
+        for (size_t b = h; b <= l && ok; b++) {
+            vcfg_state r = rin[b], f = in[b];
+            for (size_t i = bstart[b]; i < bstart[b + 1] && ok; i++) {
+                if (ops[i].vuse && !vcfg_eq(&r, &f)) ok = false;
+                vcfg_step(state, &r, &ops[i], false);
+                vcfg_step(state, &f, &ops[i], false);
+            }
+        }
+        if (!ok) continue;
+        for (size_t b = h; b <= l; b++) {
+            vcfg_state r = rin[b], f = in[b];
+            for (size_t i = bstart[b]; i < bstart[b + 1]; i++) {
+                if (vcfg_in_force(&r, &ops[i]) && !vcfg_in_force(&f, &ops[i]))
+                    bit_set(state->vcfg_hoist,
+                            (size_t)(ops[i].addr - state->vaddr) / 2);
+                vcfg_step(state, &r, &ops[i], false);
+                vcfg_step(state, &f, &ops[i], false);
+            }
+        }
+    }
+out:
+    free(rin);
+    free(rout);
+}
+
+static void vcfg_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
+                        const vcfg_edge *edges, size_t nedges)
+{
+    size_t n = 0;
+    for (uint64_t a = lo; a < hi; a += 2)
+        if (bit_test(state->starts, (size_t)(a - state->vaddr) / 2)) n++;
+    if (n == 0 || n > VCFG_REGION_MAX) return;
+    vcfg_op *ops = calloc(n, sizeof *ops);
+    size_t *bstart = calloc(n + 1, sizeof *bstart);
+    bool *entry = calloc(n, sizeof *entry);
+    vcfg_state *in = calloc(n, sizeof *in), *out = calloc(n, sizeof *out);
+    size_t *npred = calloc(n + 1, sizeof *npred);
+    if (!ops || !bstart || !entry || !in || !out || !npred) goto done;
+
+    // Decode, and stop at a jump whose target is a register.
+    size_t k = 0;
+    uint64_t prev = 0;
+    for (uint64_t a = lo; a < hi; a += 2) {
+        if (!bit_test(state->starts, (size_t)(a - state->vaddr) / 2)) continue;
+        vcfg_op *o = &ops[k++];
+        uint32_t w;
+        const rvl_dec *d = live_decode(state, a);
+        o->addr = a;
+        if (!d || !d->ok || !riscvlint_word_at(state, a, &w)) {
+            o->op = VOP_ALL_LOST;
+            o->flow = VFLOW_END;
+            o->len = 2;
+            prev = 0;
+            continue;
+        }
+        o->len = (uint8_t)rv_insn_len(w);
+        bool call;
+        o->flow = (uint8_t)vcfg_flow(state, a, w, o->len, prev, &o->target,
+                                     &call);
+        if (o->flow == VFLOW_INDIRECT) goto done;
+        unsigned rd, avl, vt;
+        int form = rv_decode_vset(w, o->len, &rd, &avl, &vt);
+        if (form) {
+            o->op = VOP_VSET;
+            o->form = (uint8_t)form;
+            o->rd = (uint8_t)rd;
+            o->avl = (uint8_t)avl;
+            o->vtype = (uint16_t)vt;
+        } else if ((o->len == 2 && (w & 0xffffu) == 0) ||
+                   (o->len == 4 && w == 0xc0001073u)) {
+            // unimp traps, and what follows is another function.
+            o->op = VOP_ALL_LOST;
+            o->flow = VFLOW_END;
+        } else if (call || (d->kind & (LIVE_CALL | LIVE_OPAQUE))) {
+            o->op = VOP_ALL_LOST;
+        } else if (rv_is_vle_ff(w, o->len)) {
+            o->op = VOP_VL_LOST;
+            o->kill = vcfg_kill(w, o->len, d);
+            o->vuse = true;
+        } else {
+            unsigned opc = RV_OPCODE(w), width = (w >> 12) & 7u;
+            unsigned csr = w >> 20;
+            o->vuse = o->len == 4 &&
+                      (opc == 0x57u ||
+                       (opc == 0x73u && (w >> 12 & 3u) != 0 &&
+                        (csr == 0xc20u || csr == 0xc21u)) ||
+                       ((opc == 0x07u || opc == 0x27u) &&
+                        (width == 0 || width >= 5)));
+            o->op = VOP_PLAIN;
+            o->kill = vcfg_kill(w, o->len, d);
+        }
+        prev = a;
+    }
+    n = k;
+
+    // Blocks. A leader is the region's start, an instruction after a
+    // transfer or a gap, and anything something else reaches.
+    size_t nb = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t a = ops[i].addr;
+        size_t unit = (size_t)(a - state->vaddr) / 2;
+        bool lead = i == 0 || ops[i - 1].flow != VFLOW_NEXT ||
+                    ops[i - 1].addr + ops[i - 1].len != a ||
+                    bit_test(state->targets, unit) ||
+                    bit_test(state->toggles, unit);
+        if (!lead) {
+            vcfg_edge key = {a, 0};
+            size_t l = 0, h = nedges;
+            while (l < h) {
+                size_t m = (l + h) / 2;
+                if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
+                else h = m;
+            }
+            lead = l < nedges && edges[l].target == a;
+        }
+        if (lead) bstart[nb++] = i;
+    }
+    bstart[nb] = n;
+
+    // Predecessors, as block indices, counted then filled.
+    #define VCFG_BLOCK_OF(addr_, out_) do { \
+        size_t l_ = 0, h_ = nb; \
+        while (h_ - l_ > 1) { \
+            size_t m_ = (l_ + h_) / 2; \
+            if (ops[bstart[m_]].addr <= (addr_)) l_ = m_; else h_ = m_; \
+        } \
+        (out_) = l_; \
+    } while (0)
+    size_t total = 0;
+    for (size_t b = 0; b < nb; b++) {
+        size_t i = bstart[b];
+        uint64_t a = ops[i].addr;
+        size_t unit = (size_t)(a - state->vaddr) / 2;
+        if (b == 0 || bit_test(state->toggles, unit)) entry[b] = true;
+        size_t cnt = 0;
+        if (b > 0) {
+            const vcfg_op *last = &ops[bstart[b] - 1];
+            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
+                last->addr + last->len == a)
+                cnt++;
+        }
+        bool any = false;
+        vcfg_edge key = {a, 0};
+        size_t l = 0, h = nedges;
+        while (l < h) {
+            size_t m = (l + h) / 2;
+            if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
+            else h = m;
+        }
+        for (size_t e = l; e < nedges && edges[e].target == a; e++) {
+            any = true;
+            if (edges[e].site < lo || edges[e].site >= hi) entry[b] = true;
+            else cnt++;
+        }
+        // Reached by something this pass cannot name: a call, a jump
+        // label, a table.
+        if (bit_test(state->targets, unit) && !any) entry[b] = true;
+        if (cnt == 0) entry[b] = true;
+        npred[b] = cnt;
+        total += cnt;
+    }
+    size_t *pstart = calloc(nb + 1, sizeof *pstart);
+    size_t *preds = calloc(total ? total : 1, sizeof *preds);
+    if (!pstart || !preds) {
+        free(pstart);
+        free(preds);
+        goto done;
+    }
+    for (size_t b = 0; b < nb; b++) pstart[b + 1] = pstart[b] + npred[b];
+    memset(npred, 0, (nb + 1) * sizeof *npred);
+    for (size_t b = 0; b < nb; b++) {
+        uint64_t a = ops[bstart[b]].addr;
+        if (b > 0) {
+            const vcfg_op *last = &ops[bstart[b] - 1];
+            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
+                last->addr + last->len == a)
+                preds[pstart[b] + npred[b]++] = b - 1;
+        }
+        vcfg_edge key = {a, 0};
+        size_t l = 0, h = nedges;
+        while (l < h) {
+            size_t m = (l + h) / 2;
+            if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
+            else h = m;
+        }
+        for (size_t e = l; e < nedges && edges[e].target == a; e++) {
+            if (edges[e].site < lo || edges[e].site >= hi) continue;
+            size_t pb;
+            VCFG_BLOCK_OF(edges[e].site, pb);
+            preds[pstart[b] + npred[b]++] = pb;
+        }
+    }
+    #undef VCFG_BLOCK_OF
+
+    // To a fixed point, in address order, which most edges follow.
+    bool settled = false;
+    for (int pass = 0; pass < VCFG_PASSES && !settled; pass++) {
+        settled = true;
+        for (size_t b = 0; b < nb; b++) {
+            vcfg_state s = entry[b] ? VCFG_BOTTOM : (vcfg_state){0};
+            for (size_t p = pstart[b]; p < pstart[b + 1]; p++)
+                s = vcfg_meet(s, out[preds[p]]);
+            in[b] = s;
+            for (size_t i = bstart[b]; i < bstart[b + 1]; i++)
+                vcfg_step(state, &s, &ops[i], false);
+            if (!vcfg_eq(&s, &out[b])) {
+                out[b] = s;
+                settled = false;
+            }
+        }
+    }
+    if (settled) {
+        for (size_t b = 0; b < nb; b++) {
+            vcfg_state st = in[b];
+            for (size_t i = bstart[b]; i < bstart[b + 1]; i++)
+                vcfg_step(state, &st, &ops[i], true);
+        }
+        vcfg_loops(state, ops, n, bstart, nb, pstart, preds, entry, in);
+    }
+    free(pstart);
+    free(preds);
+done:
+    free(ops);
+    free(bstart);
+    free(entry);
+    free(in);
+    free(out);
+    free(npred);
+}
+
+// The whole section, once: regions start at the section, at each
+// function start the caller marked, and at each call's target.
+static void vcfg_analyze(riscvlint_state *state)
+{
+    state->vcfg_done = true;
+    size_t nbytes = state->size / 2 / 8 + 1;
+    state->vcfg_same = calloc(nbytes, 1);
+    state->vcfg_hoist = calloc(nbytes, 1);
+    uint8_t *rstart = calloc(nbytes, 1);
+    vcfg_edge *edges = NULL;
+    size_t nedges = 0, cap = 0;
+    uint64_t *vsets = NULL, *vlo = NULL, *vhi = NULL;
+    size_t nvsets = 0, vcap = 0, nreg = 0;
+    if (!state->vcfg_same || !state->vcfg_hoist || !rstart || !state->starts)
+        goto done;
+    bit_set(rstart, 0);
+    if (state->entries)
+        for (size_t i = 0; i < nbytes; i++) rstart[i] |= state->entries[i];
+    // Two passes: the first finds the vsetvlis and the function starts,
+    // and the second keeps only the edges into a function holding one,
+    // which in libLLVM is a fraction of its millions of branches.
+    for (int pass = 0; pass < 2; pass++) {
+        uint64_t prev = 0;
+        for (size_t unit = 0; unit < state->size / 2; unit++) {
+            if (!bit_test(state->starts, unit)) continue;
+            uint64_t a = state->vaddr + 2 * (uint64_t)unit;
+            uint32_t w;
+            if (!riscvlint_word_at(state, a, &w)) continue;
+            unsigned len = rv_insn_len(w), rd, avl, vt;
+            if (pass == 0 && rv_decode_vset(w, len, &rd, &avl, &vt)) {
+                if (nvsets == vcap) {
+                    vcap = vcap ? 2 * vcap : 256;
+                    uint64_t *p = realloc(vsets, vcap * sizeof *p);
+                    if (!p) goto done;
+                    vsets = p;
+                }
+                vsets[nvsets++] = a;
+            }
+            uint64_t t;
+            bool call;
+            int flow = vcfg_flow(state, a, w, len, prev, &t, &call);
+            prev = a;
+            if (!t || t < state->vaddr || t >= state->vaddr + state->size)
+                continue;
+            if (call) {
+                if (pass == 0) bit_set(rstart, (size_t)(t - state->vaddr) / 2);
+                continue;
+            }
+            if (pass == 0 || (flow != VFLOW_BRANCH && flow != VFLOW_JUMP))
+                continue;
+            size_t l = 0, h = nreg;
+            while (l < h) {
+                size_t m = (l + h) / 2;
+                if (vhi[m] <= t) l = m + 1;
+                else h = m;
+            }
+            if (l == nreg || t < vlo[l]) continue;
+            if (nedges == cap) {
+                cap = cap ? 2 * cap : 1024;
+                vcfg_edge *p = realloc(edges, cap * sizeof *p);
+                if (!p) goto done;
+                edges = p;
+            }
+            edges[nedges].target = t;
+            edges[nedges].site = a;
+            nedges++;
+        }
+        if (!nvsets) goto done;
+        if (pass) break;
+        // The functions holding a vsetvli, in address order.
+        vlo = malloc(nvsets * sizeof *vlo);
+        vhi = malloc(nvsets * sizeof *vhi);
+        if (!vlo || !vhi) goto done;
+        for (size_t v = 0; v < nvsets; v++) {
+            uint64_t a = vsets[v];
+            if (nreg && a < vhi[nreg - 1]) continue;
+            size_t u = (size_t)(a - state->vaddr) / 2;
+            size_t lu = u;
+            while (lu > 0 && !bit_test(rstart, lu)) lu--;
+            size_t hu = u + 1;
+            while (hu < state->size / 2 && !bit_test(rstart, hu)) hu++;
+            vlo[nreg] = state->vaddr + 2 * (uint64_t)lu;
+            vhi[nreg] = state->vaddr + 2 * (uint64_t)hu;
+            nreg++;
+        }
+    }
+    qsort(edges, nedges, sizeof *edges, vcfg_edge_cmp);
+    for (size_t r = 0; r < nreg; r++)
+        vcfg_region(state, vlo[r], vhi[r], edges, nedges);
+done:
+    free(vlo);
+    free(vhi);
+    free(rstart);
+    free(edges);
+    free(vsets);
+}
+
+bool check_vset_in_force(riscvlint_state *state, const cs_insn *insn,
+                         riscvlint_finding *finding)
+{
+    if (!state->vcfg_done) vcfg_analyze(state);
+    if (!state->vcfg_same) return false;
+    size_t unit = (size_t)(insn->address - state->vaddr) / 2;
+    if (!bit_test(state->vcfg_same, unit)) return false;
+    uint32_t w;
+    unsigned rd, avl, vt;
+    if (!riscvlint_word_at(state, insn->address, &w) ||
+        !rv_decode_vset(w, insn->size, &rd, &avl, &vt))
+        return false;
+    char t[40];
+    vtype_text(vt, t, sizeof t);
+    finding->title = "vector configuration already in force";
+    finding->address = insn->address;
+    finding->insn_count = 1;
+    snprintf(finding->replacement, sizeof finding->replacement,
+             "delete; every path here leaves %s and this vl (4 bytes)", t);
+    return true;
+}
+
+bool check_vset_loop_invariant(riscvlint_state *state, const cs_insn *insn,
+                               riscvlint_finding *finding)
+{
+    if (!state->vcfg_done) vcfg_analyze(state);
+    if (!state->vcfg_hoist) return false;
+    size_t unit = (size_t)(insn->address - state->vaddr) / 2;
+    if (!bit_test(state->vcfg_hoist, unit)) return false;
+    uint32_t w;
+    unsigned rd, avl, vt;
+    if (!riscvlint_word_at(state, insn->address, &w) ||
+        !rv_decode_vset(w, insn->size, &rd, &avl, &vt))
+        return false;
+    char t[40];
+    vtype_text(vt, t, sizeof t);
+    finding->title = "vector configuration a loop sets on every iteration";
+    finding->address = insn->address;
+    finding->insn_count = 1;
+    snprintf(finding->replacement, sizeof finding->replacement,
+             "set %s once, before the loop", t);
+    return true;
+}
+
 static const riscvlint_check_fn riscvlint_checks[] = {
     check_call_pair_to_jal,
     check_slli_add_to_shadd,
@@ -9639,6 +10414,8 @@ static const riscvlint_check_fn riscvlint_checks[] = {
     check_lrsc_audit,
     check_call_clobber_read,
     check_frame_at_return,
+    check_vset_in_force,
+    check_vset_loop_invariant,
 };
 
 size_t riscvlint_scan(riscvlint_state *state, csh handle,

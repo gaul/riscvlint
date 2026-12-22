@@ -1,0 +1,23 @@
+vector configuration already in force at offset: 0x10 <join+0x10>: -> delete; every path here leaves e64, m1, ta, ma and this vl (4 bytes) (1 instructions)
+  vsetivli zero, 2, e0x40, m1, ta, ma
+
+vector configuration already in force at offset: 0x52 <avl_vl+0x8>: -> delete; every path here leaves e32, m1, ta, ma and this vl (4 bytes) (1 instructions)
+  vsetvli zero, a3, e0x20, m1, ta, ma
+
+vector configuration already in force at offset: 0x98 <keep+0x8>: -> delete; every path here leaves e32, m1, ta, ma and this vl (4 bytes) (1 instructions)
+  vsetvli zero, zero, e0x20, m1, ta, ma
+
+vector configuration a loop sets on every iteration at offset: 0xbc <invariant+0x8>: -> set e8, m1, ta, ma once, before the loop (1 instructions)
+  vsetivli zero, 0x10, e8, m1, ta, ma
+
+Optimization opportunities by type:
+       3  vector configuration already in force
+       1  vector configuration a loop sets on every iteration
+
+Optimization opportunities by function:
+       1  avl_vl
+       1  invariant
+       1  join
+       1  keep
+
+4 optimization opportunities in 99 instructions
