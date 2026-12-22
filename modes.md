@@ -1,7 +1,7 @@
 # Census and audit modes
 
 The reports riscvlint makes besides the lint scan: five that
-replace or join it, and three audits that report review items rather
+replace or join it, and four audits that report review items rather
 than rewrites. The [README](README.md#checks) lists them.
 
 ## ISA census (`-i`, `--isa`)
@@ -585,12 +585,12 @@ relocation, so its loads are counted as waiting on the linker.
 the target can run, so that a rewrite may use it; `-a` opts into a
 report about the code that proposes no rewrite. Every audit finding is
 a review item rather than a missed fold -- nothing at the site can be
-respelled. For two of the three the review item is a constant, so the
+respelled. For two of the four the review item is a constant, so the
 summary tallies them by value, most frequent first, and those tables
-are the report. Those two are armlint's `-a imm` and `-a const`, the
-two of its three that have a RISC-V shape; its PAC audit has none. The
+are the report. Those two are armlint's `-a imm` and `-a const`. The
 third, `-a lrsc`, is RISC-V's own and is about correctness rather than
-cost.
+cost, and so is the fourth, `-a correctness`, armlint's audit of code
+suspected wrong. armlint's PAC audit has no RISC-V shape.
 
 Audit findings count toward the total and the exit status like any
 other, so a test suite that gates on a clean run should not pass `-a`.
@@ -764,3 +764,71 @@ corpus it reports none. It once reported libxul's spin lock in
 SpiderMonkey's `MonotonicNow`, which branches back to its own `lr` while
 the lock is held; that is the compare-fail exit with the outer loop
 merged into the retry, and is no longer reported. TODO.md's entry on the two correctness probes has the sizing.
+
+### Correctness audit (`-a correctness`)
+
+`-a correctness` reports code suspected wrong, where every other
+finding says it is longer or slower than it need be: armlint's audit,
+with the checks that have a RISC-V shape. Two of them, each a walk
+along a straight line.
+
+* **A register read after an indirect call left it undefined.** A
+  `jalr ra` or `c.jalr`, then a read of t0-t6 or a2-a7 before anything
+  writes it. The psABI keeps none of them across a call and returns
+  nothing in them, so the reader acts on whatever the callee left.
+  Reported at the call:
+
+  ```
+  register read after an indirect call left it undefined (correctness audit) at offset: 0x4: -> t0 read at 0x6 before anything wrote it (2 instructions)
+    jalr a5
+    add a0, a0, t0
+  ```
+
+  A call to a named function is exempt, `auipc` + `jalr` or `auipc` +
+  `ld` + `jalr` through the GOT: a compiler that sees the callee may
+  keep values in its scratch registers across it, as GCC's
+  `-fipa-ra` does.
+* **A return that leaves the frame wrong.** From an allocation `addi
+  sp,sp,-N` to the `ret`: sp still below where the allocation found
+  it, or ra or one of s0-s11 stored through sp or s0 before anything
+  wrote it, then written, and not loaded again. sp is followed through
+  the frame pointer, `addi s0,sp,K` and `addi sp,s0,-J`, and any load
+  counts as a restore, wherever from, as `longjmp` restores. Reported
+  at the allocation, with the `ret`.
+
+A walk ends at a branch target, a jump, data, a function symbol, or a
+trap, and never claims what holds only on some paths. The rest of what
+stops it is what the first run over the corpus below reported wrongly,
+41 files' worth:
+
+* *Calls that do not return.* An error handler called through a
+  pointer -- iptables' `exit_err`, bfd's error handler -- is followed
+  by the next function, whose prologue reads its own arguments. So the
+  first walk ends at an allocation of stack and at a function symbol,
+  from `.symtab` or `.dynsym`, and the second does not judge a return
+  after a call with no epilogue since. A call through the GOT is
+  exempt for the same reason: in libLLVM and libprotobuf the code
+  after such calls was another function or a cold path.
+* *Traps.* The kernel's `BUG()` is an `ebreak` and `__builtin_trap()`
+  an `unimp`, and what follows either is another path or function.
+  Every frame finding in the kernel modules, Rust and D was this.
+* *OCaml.* Its frames move sp by 8 and its exception handlers are
+  entered with sp set by the runtime, so a frame moved by other than a
+  multiple of 16, which the psABI never does, is not judged.
+
+Go keeps its own convention -- results in a2-a7 and more, arguments in
+t0 and t1, no callee-saved register but ra -- so the register claims
+stand down where the file has Go's function table, and only sp is
+judged.
+
+| corpus | files | indirect calls followed | returns judged | findings |
+| --- | ---: | ---: | ---: | ---: |
+| Debian 13 riscv64 (cfarm95) | 4,745 | 1,940,494 | 649,827 | 0 |
+| Alpine 3.25 riscv64 (cfarm94) | 2,334 | 800,757 | 300,891 | 0 |
+| both | 7,079 | 2,741,251 | 950,718 | 0 |
+
+"Indirect calls followed" excludes the calls to a named function.
+`fixtures/correctness.s` holds one of each finding and one of each
+shape that must not be one. Not covered: the floating-point
+registers, a read or a return on a path that joins another, a tail
+call, and `.eh_frame`, which armlint's audit also holds to the code.

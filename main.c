@@ -33,6 +33,7 @@
 #define EM_RISCV      243
 #define SHT_PROGBITS  1
 #define SHT_SYMTAB    2
+#define SHT_DYNSYM    11
 #define SHT_RELA      4
 #define SHT_NOBITS    8
 #define SHF_WRITE     0x1
@@ -1825,6 +1826,34 @@ static uint8_t *resolve_branches(const uint8_t *base, size_t map_len,
     return copy;
 }
 
+// Every defined function symbol's address, from .symtab and from
+// .dynsym, which is all a stripped shared object keeps, and Go's
+// function table.
+static void mark_function_starts(riscvlint_state *state, const uint8_t *base,
+                                 size_t map_len, const Elf64_Ehdr *eh,
+                                 const sym_index *syms)
+{
+    for (size_t i = 0; i < syms->n; i++)
+        riscvlint_state_set_entries(state, &syms->e[i].value, 1);
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(base + eh->e_shoff);
+    for (unsigned i = 0; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type != SHT_DYNSYM ||
+            sh[i].sh_entsize != sizeof(Elf64_Sym))
+            continue;
+        if (sh[i].sh_offset > map_len ||
+            sh[i].sh_size > map_len - sh[i].sh_offset)
+            continue;
+        const Elf64_Sym *sym = (const Elf64_Sym *)(base + sh[i].sh_offset);
+        size_t n = sh[i].sh_size / sizeof(Elf64_Sym);
+        for (size_t j = 0; j < n; j++) {
+            if ((sym[j].st_info & 0xf) != STT_FUNC || sym[j].st_shndx == 0)
+                continue;
+            uint64_t v = sym[j].st_value;
+            riscvlint_state_set_entries(state, &v, 1);
+        }
+    }
+}
+
 // `set` says the state already holds this section, set for -c and
 // read since only by the chain scan, which changes nothing the checks
 // read; setting it again would decode the section a second time.
@@ -1840,6 +1869,10 @@ static void scan_section(csh handle, riscvlint_state *state,
         !riscvlint_state_set_section_data(state, handle, code, size, vaddr,
                                           data, ndata))
         return;
+    // Function starts, for the audit walks that must not run from one
+    // function into the next.
+    if (riscvlint_state_audits(state) & RISCVLINT_AUDIT_CORRECTNESS)
+        mark_function_starts(state, base, map_len, eh, syms);
 
     // Relocations against this section make its call immediates
     // placeholders; collect them so the checks can skip those sites.
@@ -2055,6 +2088,9 @@ static int scan_file(csh handle, const char *path)
             }
             riscvlint_state_set_extensions(state, effective);
             riscvlint_state_set_audits(state, audits);
+            // Go keeps its own register convention, which the
+            // correctness audit's register claims do not hold for.
+            riscvlint_state_set_go(state, go.valid);
             riscvlint_state_set_image(state, image_read, &im);
             // The two notes above as fields: a reader of the document
             // needs them for the same reason a reader of the report
@@ -2261,7 +2297,7 @@ static const struct option_spec options[] = {
      "where separate debug files live (default /usr/lib/debug;\n"
      "empty for none)"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
-     "also run the imm, const or lrsc audit"},
+     "also run the imm, const, lrsc or correctness audit"},
     {OPT_HELP, "-h", "--help", NULL,
      "print this help"},
 };
@@ -2381,7 +2417,7 @@ int main(int argc, char **argv)
             unsigned a;
             if (!riscvlint_parse_audit_name(value, &a)) {
                 fprintf(stderr, "%s: unknown --enable audit '%s' (known: imm, "
-                        "const)\n", argv[0], value);
+                        "const, lrsc, correctness)\n", argv[0], value);
                 return 2;
             }
             audits |= a;

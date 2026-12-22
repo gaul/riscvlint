@@ -1,0 +1,45 @@
+register read after an indirect call left it undefined (correctness audit) at offset: 0x4: -> t0 read at 0x6 before anything wrote it (2 instructions)
+  jalr a5
+  add a0, a0, t0
+
+call pair foldable to jal at offset: 0x8: -> jal ra, 0x74 (2 instructions)
+  auipc ra, 0
+  jalr 0x6c(ra)
+
+register read after an indirect call left it undefined (correctness audit) at offset: 0x20: -> a2 read at 0x22 before anything wrote it (2 instructions)
+  jalr a5
+  mv a0, a2
+
+return with the stack pointer not restored (correctness audit) at offset: 0x32: -> sp 16 bytes below where it was before 0x32, at the ret at 0x38 (4 instructions)
+  addi sp, sp, -0x10
+  sd ra, 8(sp)
+  ld ra, 8(sp)
+  ret 
+
+load of a value the register still holds at offset: 0x36: -> delete; ra still holds 8(sp) from the store at 0x34 (2 bytes) (1 instructions)
+  ld ra, 8(sp)
+
+return with a saved register not restored (correctness audit) at offset: 0x3a: -> s1 saved, then written and not loaded again before the ret at 0x46 (7 instructions)
+  addi sp, sp, -0x20
+  sd ra, 0x18(sp)
+  sd s1, 0x10(sp)
+  li s1, 5
+  ld ra, 0x18(sp)
+  addi sp, sp, 0x20
+  ret 
+
+load of a value the register still holds at offset: 0x42: -> delete; ra still holds 24(sp) from the store at 0x3c (2 bytes) (1 instructions)
+  ld ra, 0x18(sp)
+
+call pair foldable to jal at offset: 0x62: -> jal ra, 0x76 (2 instructions)
+  auipc ra, 0
+  jalr 0x14(ra)
+
+Optimization opportunities by type:
+       2  call pair foldable to jal
+       2  load of a value the register still holds
+       2  register read after an indirect call left it undefined (correctness audit)
+       1  return with a saved register not restored (correctness audit)
+       1  return with the stack pointer not restored (correctness audit)
+
+8 optimization opportunities in 50 instructions

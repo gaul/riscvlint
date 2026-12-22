@@ -91,7 +91,7 @@ what got written.
 
 </details>
 
-Besides the lint scan riscvlint makes five reports and three audits,
+Besides the lint scan riscvlint makes five reports and four audits,
 each described in [modes.md](modes.md):
 
 | Mode | Reports |
@@ -104,6 +104,7 @@ each described in [modes.md](modes.md):
 | [`-a imm`](modes.md#immediate-misfit-audit--a-imm) | constants whose consumer has an immediate form the value misses |
 | [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
 | [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
+| [`-a correctness`](modes.md#correctness-audit--a-correctness) | code suspected wrong: a register read after an indirect call left it undefined, and a return that leaves sp or a saved register wrong |
 
 ## Building
 
@@ -226,7 +227,7 @@ the files.
 | `--json` | the findings as a JSON document on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `zba`, `zbb`, `zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas` or `c`; `rva20`, `rva22` and `rva23` name a profile |
 | `--debug-dir DIR` | where separate debug files live, for a binary whose arch attributes are there (default `/usr/lib/debug`; empty for none) |
-| `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const` or `lrsc` audit |
+| `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const`, `lrsc` or `correctness` audit |
 | `-h`, `--help` | print this table |
 
 Pass `-m NAME` (`--assume`), which may be repeated, to pin the

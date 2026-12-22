@@ -1358,6 +1358,21 @@ binaries it found two populations a check could take up:
   pool stays in L1 and loses from L2 on the X60, so whether a check
   should say anything depends on the core.
 
+## Correctness audit, as `-a correctness` measures it  [implemented]
+
+Two of armlint's correctness checks with a RISC-V shape: a read of a
+scratch register an indirect call left undefined, and a return that
+leaves sp or a saved register wrong; see
+[modes.md](modes.md#correctness-audit--a-correctness). Over 7,079 ELF
+files from Debian 13 and Alpine 3.25 the first version reported 41
+files, every one wrong: calls through a pointer or the GOT that do not
+return, walks past `ebreak` and `unimp`, and OCaml's 8-byte frames.
+With those handled it reports none, having followed 2,741,251
+indirect calls and judged 950,718 returns.
+
+Not yet done: armlint's `.eh_frame` check, which holds the unwind
+tables to the prologues, and the floating-point registers.
+
 ## Measured and rejected
 
 Worth recording so nobody re-derives them from intuition.

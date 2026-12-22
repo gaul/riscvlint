@@ -1344,6 +1344,7 @@ struct riscvlint_state {
     // and the edges sorted by site. `edges_lost` says one could not be
     // kept, so a walk reaching a site cannot know where it goes.
     uint8_t *toggles;
+    uint8_t *entries;   // function starts, one bit per 2-byte unit; or NULL
     struct rvl_edge { uint64_t site, target; } *edges;
     size_t nedges;
     bool edges_lost;
@@ -1358,6 +1359,7 @@ struct riscvlint_state {
     size_t npreds, preds_cap;
     unsigned exts;      // extensions declared by Tag_RISCV_arch
     unsigned audits;    // the -a audits opted into, RISCVLINT_AUDIT_*
+    bool go;            // Go's register ABI, not the psABI
     csh handle;         // for the liveness walk, which must disassemble
                         // ahead of the caller's own cursor
     cs_insn *probe;
@@ -1484,6 +1486,7 @@ void riscvlint_state_destroy(riscvlint_state *state)
     free(state->relocs);
     free(state->data);
     free(state->toggles);
+    free(state->entries);
     free(state->edges);
     free(state->starts);
     free(state->nonjump);
@@ -1615,8 +1618,10 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
     free(state->relocs);
     free(state->data);
     free(state->toggles);
+    free(state->entries);
     free(state->starts);
     free(state->nonjump);
+    state->entries = NULL;
     state->targets = NULL;
     state->relocs = NULL;
     state->data = NULL;
@@ -1994,6 +1999,10 @@ bool riscvlint_parse_audit_name(const char *name, unsigned *audits)
     }
     if (strcmp(name, "const") == 0) {
         *audits = RISCVLINT_AUDIT_CONST;
+        return true;
+    }
+    if (strcmp(name, "correctness") == 0) {
+        *audits = RISCVLINT_AUDIT_CORRECTNESS;
         return true;
     }
     if (strcmp(name, "lrsc") == 0) {
@@ -9304,6 +9313,270 @@ bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
 
 // ---- running every check ----
 
+// ---- correctness audit (-a correctness) ----
+
+#define CLOBBER_WALK 64
+#define FRAME_WALK   4096
+
+// The integer registers a call leaves undefined under the psABI and
+// that bring back no result: t0-t2, a2-a7 and t3-t6.
+#define CLOBBERED ((0x7ull << 5) | (0x3full << 12) | (0xfull << 28))
+// The ones a callee keeps: ra for its return, s0-s11.
+#define KEPT ((1ull << 1) | (0x3ull << 8) | (0x3ffull << 18))
+
+void riscvlint_state_set_go(riscvlint_state *state, bool go)
+{
+    state->go = go;
+}
+
+void riscvlint_state_set_entries(riscvlint_state *state,
+                                 const uint64_t *addrs, size_t count)
+{
+    if (!state->code) return;
+    if (!state->entries) {
+        state->entries = calloc(state->size / 2 / 8 + 1, 1);
+        if (!state->entries) return;
+    }
+    for (size_t i = 0; i < count; i++)
+        if (addrs[i] >= state->vaddr && addrs[i] - state->vaddr < state->size)
+            bit_set(state->entries, (size_t)(addrs[i] - state->vaddr) / 2);
+}
+
+// The raw bytes of the instruction at `a`, as many as it has.
+static uint32_t corr_word(const riscvlint_state *state, uint64_t a,
+                          unsigned len)
+{
+    uint32_t w = 0;
+    memcpy(&w, state->code + (a - state->vaddr), len < 4 ? len : 4);
+    return w;
+}
+
+// A trap: `ebreak`, which is BUG() and WARN() in the kernel, or `unimp`,
+// which is __builtin_trap(). What follows one is often another function
+// or another path, so a walk ends there.
+static bool corr_trap(uint32_t w, unsigned len)
+{
+    if (len == 2) return (w & 0xffffu) == 0 || (w & 0xffffu) == 0x9002u;
+    return w == 0x00100073u || w == 0xc0001073u;
+}
+
+// Whether a walk may go on to `a` as code nothing else reaches.
+static bool corr_straight(const riscvlint_state *state, uint64_t a)
+{
+    if (a < state->vaddr || a >= state->vaddr + state->size) return false;
+    size_t bit = (size_t)(a - state->vaddr) / 2;
+    if (bit_test(state->targets, bit)) return false;
+    if (bit_test(state->toggles, bit)) return false;
+    if (state->data && bit_test(state->data, bit)) return false;
+    if (state->entries && bit_test(state->entries, bit)) return false;
+    return true;
+}
+
+// Whether the four-byte instruction ending at `a` starts there and
+// nothing branches past it to `a`.
+static bool corr_before(const riscvlint_state *state, uint64_t a,
+                        uint32_t *w)
+{
+    if (a < state->vaddr + 4 || riscvlint_is_branch_target(state, a))
+        return false;
+    if (!bit_test(state->starts, (size_t)(a - 4 - state->vaddr) / 2))
+        return false;
+    *w = corr_word(state, a - 4, 4);
+    return true;
+}
+
+static bool corr_direct(const riscvlint_state *state, uint64_t call,
+                        unsigned rs1)
+{
+    uint32_t w;
+    unsigned rd, base, data;
+    int64_t imm;
+    rv_mem_kind kind;
+    if (!corr_before(state, call, &w)) return false;
+    if (rv_decode_auipc(w, &rd, &imm)) return rd == rs1;
+    if (!rv_decode_mem(w, 4, &kind, &data, &base, &imm) ||
+        kind != RV_MEM_LD || data != rs1 || base != rs1)
+        return false;
+    return corr_before(state, call - 4, &w) &&
+           rv_decode_auipc(w, &rd, &imm) && rd == rs1;
+}
+
+bool check_call_clobber_read(riscvlint_state *state, const cs_insn *insn,
+                             riscvlint_finding *finding)
+{
+    if (!(state->audits & RISCVLINT_AUDIT_CORRECTNESS)) return false;
+    // Go returns results in a2-a7 and passes arguments in t0 and t1.
+    if (state->go || !state->dec) return false;
+    uint32_t w = corr_word(state, insn->address, insn->size);
+    unsigned rd, rs1;
+    int64_t off;
+    if (insn->size == 4) {
+        if (!rv_decode_jalr(w, &rd, &rs1, &off) || rd != 1) return false;
+    } else if (insn->size == 2 && (w & 0xf07fu) == 0x9002u &&
+               ((w >> 7) & 0x1fu) != 0) {
+        rs1 = (w >> 7) & 0x1fu;                         // c.jalr
+    } else {
+        return false;
+    }
+    // A call to a named function is direct: `auipc` + `jalr`, or through
+    // the GOT, `auipc` + `ld` + `jalr`, as -fno-plt calls. A compiler
+    // that sees the callee may keep values in its scratch registers
+    // across it, as GCC's -fipa-ra does, or know it does not return.
+    if (corr_direct(state, insn->address, rs1)) return false;
+
+    uint64_t undef = CLOBBERED;
+    uint64_t a = insn->address + insn->size;
+    unsigned n = 1;
+    for (int budget = CLOBBER_WALK; budget > 0; budget--) {
+        if (!corr_straight(state, a)) return false;
+        const rvl_dec *d = live_decode(state, a);
+        if (!d || !d->ok) return false;
+        n++;
+        uint32_t w2 = corr_word(state, a, d->len);
+        // A call that does not return runs into the next function, whose
+        // prologue reads its own arguments.
+        int64_t k;
+        if (corr_trap(w2, d->len) ||
+            (rv_decode_sp_adjust(w2, d->len, &k) && k < 0))
+            return false;
+        // Capstone's read, held to a field of the encoding naming it.
+        uint64_t hit = d->reads & undef;
+        for (unsigned r = 5; r < 32; r++) {
+            if (!(hit >> r & 1) || !rv_may_name(w2, d->len, r)) continue;
+            finding->title = "register read after an indirect call left it "
+                             "undefined (correctness audit)";
+            finding->address = insn->address;
+            finding->insn_count = n;
+            snprintf(finding->replacement, sizeof finding->replacement,
+                     "%s read at 0x%" PRIx64 " before anything wrote it",
+                     rv_reg_name(r), a);
+            return true;
+        }
+        if (d->kind & (LIVE_CALL | LIVE_RET | LIVE_UNCOND | LIVE_OPAQUE))
+            return false;
+        if (rv_ends_region(w2, d->len)) return false;
+        undef &= ~d->writes;
+        if (!undef) return false;
+        a += d->len;
+    }
+    return false;
+}
+
+bool check_frame_at_return(riscvlint_state *state, const cs_insn *insn,
+                           riscvlint_finding *finding)
+{
+    if (!(state->audits & RISCVLINT_AUDIT_CORRECTNESS)) return false;
+    if (!state->dec) return false;
+    int64_t sp;
+    if (!rv_decode_sp_adjust(corr_word(state, insn->address, insn->size),
+                             insn->size, &sp) || sp >= 0 || sp % 16)
+        return false;
+
+    // sp and s0 as offsets from sp before this allocation. Which of the
+    // kept registers were saved before anything wrote them, which were
+    // written since and not loaded again, and which were written at all.
+    bool fp_known = false;
+    int64_t fp = 0;
+    uint64_t saved = 0, dirty = 0, written = 0;
+    // A call no epilogue has followed: a return after it may belong to
+    // the next function, the call having been one that does not return.
+    bool after_call = false;
+    uint64_t a = insn->address + insn->size;
+    unsigned n = 1;
+    for (int budget = FRAME_WALK; budget > 0; budget--) {
+        if (!corr_straight(state, a)) return false;
+        const rvl_dec *d = live_decode(state, a);
+        if (!d || !d->ok) return false;
+        n++;
+        unsigned len = d->len;
+        uint32_t w2 = corr_word(state, a, len);
+        if (corr_trap(w2, len)) return false;
+
+        int64_t k, imm;
+        unsigned rd, rs1;
+        if (rv_decode_sp_adjust(w2, len, &k)) {
+            // The psABI keeps sp 16-byte aligned. OCaml moves it by 8,
+            // and its exception handlers are entered with sp set by the
+            // runtime, where a straight line cannot follow.
+            if (k % 16) return false;
+            // A second allocation straight after a call is the next
+            // function's prologue.
+            if (k < 0 && after_call) return false;
+            if (k > 0) after_call = false;
+            sp += k;
+            if (sp > 0) return false;
+        } else if (d->writes >> 2 & 1) {
+            // The frame-pointer epilogue, `addi sp,s0,-K`.
+            if (!fp_known || !rv_decode_addi(w2, len, &rd, &rs1, &imm) ||
+                rd != 2 || rs1 != 8)
+                return false;
+            sp = fp + imm;
+            after_call = false;
+            if (sp > 0) return false;
+        }
+        if (d->writes >> 8 & 1) {
+            fp_known = rv_decode_addi(w2, len, &rd, &rs1, &imm) && rd == 8 &&
+                       rs1 == 2;
+            fp = sp + imm;
+        }
+
+        rv_mem_kind kind;
+        unsigned data, base;
+        int64_t off;
+        bool mem = rv_decode_mem(w2, len, &kind, &data, &base, &off) &&
+                   !rv_mem_is_fp(kind);
+        bool load = mem && !rv_mem_is_store(kind);
+        uint64_t bit = mem ? 1ull << data : 0;
+        if (mem && !load) {
+            if ((base == 2 || (base == 8 && fp_known)) && (bit & KEPT) &&
+                !(written & bit))
+                saved |= bit;
+        } else if (load) {
+            // Any load counts as a restore, wherever from: longjmp and a
+            // context switch restore that way.
+            dirty &= ~bit;
+            if (data == 1) after_call = false;
+        }
+        dirty |= d->writes & KEPT & saved & ~(load ? bit : 0);
+        written |= d->writes & KEPT;
+
+        if (d->kind & LIVE_RET) {
+            if (after_call) return false;
+            if (sp < 0) {
+                finding->title = "return with the stack pointer not restored "
+                                 "(correctness audit)";
+                snprintf(finding->replacement, sizeof finding->replacement,
+                         "sp %" PRId64 " bytes below where it was before "
+                         "0x%" PRIx64 ", at the ret at 0x%" PRIx64, -sp,
+                         insn->address, a);
+            } else if (dirty && !state->go) {
+                // Go keeps no register across a call but ra.
+                unsigned r = 1;
+                while (!(dirty >> r & 1)) r++;
+                finding->title = "return with a saved register not restored "
+                                 "(correctness audit)";
+                snprintf(finding->replacement, sizeof finding->replacement,
+                         "%s saved, then written and not loaded again before "
+                         "the ret at 0x%" PRIx64, rv_reg_name(r), a);
+            } else {
+                return false;
+            }
+            finding->address = insn->address;
+            finding->insn_count = n;
+            return true;
+        }
+        if (d->kind & LIVE_CALL) {
+            // A call that links through anything but ra is millicode,
+            // such as -msave-restore's, which moves sp itself.
+            if (!(d->writes >> 1 & 1)) return false;
+            after_call = true;
+        }
+        if (d->kind & LIVE_UNCOND) return false;
+        a += len;
+    }
+    return false;
+}
+
 static const riscvlint_check_fn riscvlint_checks[] = {
     check_call_pair_to_jal,
     check_slli_add_to_shadd,
@@ -9364,6 +9637,8 @@ static const riscvlint_check_fn riscvlint_checks[] = {
     check_imm_misfit_audit,
     check_const_audit,
     check_lrsc_audit,
+    check_call_clobber_read,
+    check_frame_at_return,
 };
 
 size_t riscvlint_scan(riscvlint_state *state, csh handle,

@@ -361,9 +361,11 @@ typedef enum {
     RISCVLINT_AUDIT_IMM   = 1u << 0,    // -a imm: check_imm_misfit_audit
     RISCVLINT_AUDIT_CONST = 1u << 1,    // -a const: check_const_audit
     RISCVLINT_AUDIT_LRSC  = 1u << 2,    // -a lrsc: check_lrsc_audit
+    RISCVLINT_AUDIT_CORRECTNESS = 1u << 3,  // -a correctness: the two below
 } riscvlint_audit;
 
-// One -a argument: `imm`, `const` or `lrsc`. False for anything else.
+// One -a argument: `imm`, `const`, `lrsc` or `correctness`. False for
+// anything else.
 bool riscvlint_parse_audit_name(const char *name, unsigned *audits);
 
 void riscvlint_state_set_audits(riscvlint_state *state, unsigned audits);
@@ -1848,6 +1850,50 @@ bool check_const_audit(riscvlint_state *state, const cs_insn *insn,
 // every one in the detail.
 bool check_lrsc_audit(riscvlint_state *state, const cs_insn *insn,
                       riscvlint_finding *finding);
+
+// Correctness audit (opt-in, RISCVLINT_AUDIT_CORRECTNESS / -a
+// correctness): code suspected wrong, where every other finding says it
+// is longer or slower than it need be. Both checks walk a straight
+// line, stopping at a branch target, a jump, a trap (`ebreak`,
+// `unimp`), data, or anything they cannot follow, and report only what
+// holds on that line.
+//
+// A read of a register an indirect call left undefined: `jalr ra` or
+// `c.jalr`, then a read of t0-t6 or a2-a7 before anything writes it.
+// The psABI preserves none of them and returns nothing in them, so the
+// reader acts on what the callee left. A call to a named function is
+// exempt -- `auipc` + `jalr`, or `auipc` + `ld` + `jalr` through the
+// GOT -- since a compiler that sees the callee may know it leaves a
+// register alone, or that it does not return. So is the next
+// function's prologue, which an allocation of stack marks: the call
+// before it did not return. Reported at the call.
+bool check_call_clobber_read(riscvlint_state *state, const cs_insn *insn,
+                             riscvlint_finding *finding);
+
+// A return that leaves the frame wrong, walked from an allocation
+// `addi sp,sp,-N` to the `ret`: sp still below where the allocation
+// found it, or ra or one of s0-s11 stored through sp or s0 before
+// anything wrote it, written after, and not loaded again. sp is
+// followed through the frame pointer, `addi s0,sp,K` and `addi
+// sp,s0,-J`. A return after a call with no epilogue since is not
+// judged, since the call may never return and the code after it
+// belong to another function, and neither is a frame moved by other
+// than a multiple of 16, which the psABI never does and OCaml does.
+// Reported at the allocation.
+bool check_frame_at_return(riscvlint_state *state, const cs_insn *insn,
+                           riscvlint_finding *finding);
+
+// Marks where functions start, from the symbol table, so that the
+// correctness audit's walks end there: a call that does not return is
+// followed by the next function, which nothing in the section need
+// branch to. Call after riscvlint_state_set_section; calls accumulate.
+void riscvlint_state_set_entries(riscvlint_state *state,
+                                 const uint64_t *addrs, size_t count);
+
+// Go's ABIInternal passes and returns values in registers the psABI
+// leaves undefined across a call, and keeps none but ra, so the
+// correctness audit's register claims stand down for it.
+void riscvlint_state_set_go(riscvlint_state *state, bool go);
 
 // A transfer whose target is an unconditional jump: a conditional
 // branch, `j` or `jal` whose target is a `j`, a `c.j` or V8's far jump
