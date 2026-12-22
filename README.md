@@ -1,24 +1,34 @@
 # riscvlint
 
-A RISC-V analogue of [armlint](https://github.com/gaul/armlint): a static
-checker for missed peephole opportunities in riscv64 binaries.
+riscvlint examines riscv64 machine code to find missed peephole
+opportunities. For example, indexing an array of 8-byte elements as
 
-Fifty-six checks and three audits (`-a imm`, `-a const`, `-a lrsc`) are
-implemented,
-and the ledger's candidate list is empty.
-[TODO.md](TODO.md) is that ledger:
-every candidate that was measured, the population it came back with,
-and the ones rejected on that evidence.
-What got written was decided by the corpus rather than by intuition,
-and what did not get written was rejected the same way.
+```asm
+slli a0, a0, 3
+add  a0, a0, a1
+```
+
+is two instructions where one would do, because Zba, part of RVA23,
+scales the index itself:
+
+```asm
+sh3add a0, a0, a1
+```
+
+riscvlint helps compiler writers and assembly authors generate tighter
+code, and documents corners of the RISC-V instruction set.
 
 ## Checks
 
 Each row links to the check's entry in [checks.md](checks.md): what
 it matches, what makes the rewrite sound, and what it found. What
 every check reports over the corpus is in
-[TODO.md](TODO.md#findings-by-check), with the candidates measured and
-rejected.
+[TODO.md](TODO.md#findings-by-check), with every candidate measured and
+the ones rejected on that evidence: the corpus, not intuition, decided
+what got written.
+
+<details>
+<summary>All 50+ checks (click to expand)</summary>
 
 | Pattern | Rewrite |
 | --- | --- |
@@ -79,12 +89,26 @@ rejected.
 | [`auipc` + `fld`/`flw` of a pooled constant](checks.md#floating-point-constant-fli-would-have-built) | `fli.d`/`fli.s` (Zfa) |
 | [`li` chain + `fmv.d.x`/`fmv.w.x`](checks.md#floating-point-constant-built-through-an-integer-register) | `fli.d`/`fli.s` (Zfa) |
 
+</details>
+
+Besides the lint scan riscvlint makes four reports and three audits,
+each described in [modes.md](modes.md):
+
+| Mode | Reports |
+| --- | --- |
+| [`-i`, `--isa`](modes.md#isa-census--i---isa) | every instruction attributed to the extensions it needs, and the RVA profile they imply |
+| [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, in what role and encoding width, and what the choice cost in compressed forms |
+| [`-u`, `--fusion`](modes.md#macro-op-fusion--u---fusion) | the adjacent pairs each fusing core would issue as one operation, and the pairs one rewrite from fusing |
+| [`-c`, `--constants`](modes.md#constant-chains--c---constants) | every constant the code materializes, by value and by the instructions it costs |
+| [`-a imm`](modes.md#immediate-misfit-audit--a-imm) | constants whose consumer has an immediate form the value misses |
+| [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
+| [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
+
 ## Building
 
-Requires Capstone 6. Capstone 5.0.x decodes RISC-V too thinly to be
-useful here -- it lacks the extension mode flags that let a disassembler
-see Zba/Zbb/Zbs and the vector encodings a current distro binary
-contains, and 5.0.6 is what most systems still ship.
+riscvlint requires Capstone 6. Capstone 5.0.x, what most systems still
+ship, lacks the extension mode flags that let a disassembler see
+Zba/Zbb/Zbs and the vector encodings a current distro binary contains.
 
 ```sh
 git clone https://github.com/capstone-engine/capstone   # branch: next
@@ -95,54 +119,100 @@ cd capstone && cmake -B build -G Ninja \
 ninja -C build && ninja -C build install
 ```
 
-Then `make`, or `make CAPSTONE_PREFIX=/path/to/install`. The link is
-static on purpose: with a shared link the system's Capstone 5 wins at run
-time and reports subtly wrong output rather than failing.
-
-`make test` runs the unit suite, `make integration-test` the snapshot
-fixtures under `fixtures/`, `make driver-test` the driver's exit
-statuses and verbosity default, `make json-test` the `--json` document,
-`make gopclntab-test` the Go function-table parser, and `make tools`
-the mining utilities. `scripts/check_table.py` regenerates
-TODO.md's per-check table from a corpus scan, and `--check` makes it say
-whether the committed one is stale. Every shell suite exits 2 rather than 0 when it
-cannot find a clang that targets riscv64 -- and, for the linked
-fixtures, an lld that can link it -- so a missing toolchain cannot pass
-by testing nothing.
-
-CI (`.github/workflows/ci.yml`) runs those suites on x86-64 and arm64
-Ubuntu and in a Fedora container, and the [decoder sweep](design.md#the-exhaustive-decoder-sweep), none of
-which needs RISC-V hardware. `tools/rwfuzz` does, and GitHub hosts no
-RISC-V runners, so CI cross-builds it and runs `make rwfuzz-test` under
-qemu-user:
+Build:
 
 ```sh
-make CC=riscv64-linux-gnu-gcc AR=riscv64-linux-gnu-ar \
-    CAPSTONE_PREFIX=/path/to/riscv64/install tools/rwfuzz
-QEMU_LD_PREFIX=/usr/riscv64-linux-gnu \
-    RWFUZZ_EXEC="qemu-riscv64 -cpu max" make rwfuzz-test
+git clone https://github.com/gaul/riscvlint.git riscvlint
+cd riscvlint
+make CAPSTONE_PREFIX=/path/to/capstone/install
 ```
 
-`scripts/build_capstone.sh` builds the pinned Capstone as the start of
-this section does, for the host or, given cmake cross arguments, riscv64.
+The link is static on purpose: with a shared link the system's
+Capstone 5 wins at run time and reports subtly wrong output rather than
+failing.
 
-[Tests](design.md#tests) describes the decoder sweep and the
-compressibility audit, which hold riscvlint's decoders to Capstone
-and to LLVM.
+`make test` runs the unit tests and `make integration-test` the
+snapshot suite under `fixtures/`; on a riscv64 host `make rwfuzz-test`
+also runs each finding's rewrite natively against the original.
+[Tests](design.md#tests) describes the other suites, the decoder
+sweep, the compressibility audit and CI, which runs `rwfuzz` under
+qemu-user.
 
-## Options
+## Usage
+
+riscvlint is intended to be part of compiler test suites which should
+`#include "riscvlint.h"` and link `libriscvlint.a` (`make lib`).
+Hand the just-emitted machine code to `riscvlint_scan`; its return
+value is the number of opportunities found, which a test can assert is
+zero:
+
+```c
+#include <stdio.h>
+#include "riscvlint.h"   // also includes <capstone/capstone.h>
+
+static void print(void *ctx, const riscvlint_finding *f)
+{
+    (void)ctx;
+    printf("%#llx: %s -> %s\n", (unsigned long long)f->address, f->title,
+           f->replacement);
+}
+
+// code/code_len: the riscv64 bytes to check (e.g. a function the
+// compiler just emitted); base_addr is the address they load at.
+// Returns the opportunity count (0 == clean), or -1 on an error.
+long lint(const uint8_t *code, size_t code_len, uint64_t base_addr)
+{
+    csh handle;
+    if (cs_open(CS_ARCH_RISCV, RISCVLINT_CS_MODE, &handle) != CS_ERR_OK) {
+        return -1;
+    }
+    cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON);
+
+    unsigned exts = 0;
+    riscvlint_parse_ext_name("rva23", &exts);   // what the target runs
+    riscvlint_state *state = riscvlint_state_create();
+    riscvlint_state_set_extensions(state, exts | RISCVLINT_EXT_DECLARED);
+    long findings = -1;
+    if (riscvlint_state_set_section(state, handle, code, code_len,
+                                    base_addr)) {
+        findings = (long)riscvlint_scan(state, handle, code, code_len,
+                                        base_addr, print, /*ctx=*/NULL,
+                                        /*instructions=*/NULL,
+                                        /*skipped=*/NULL);
+    }
+    riscvlint_state_destroy(state);
+    cs_close(&handle);
+    return findings;
+}
+```
+
+The callback is optional -- pass `NULL` to only count -- and is called
+once per opportunity with its check, the address of its first
+instruction and the rewrite. For an unlinked object,
+`riscvlint_state_set_relocs` marks the words that carry a relocation,
+whose placeholder immediates a range test would misread;
+`riscvlint_state_set_image` lets the one check that reads a constant
+pool resolve it. `riscvlint.h` documents each.
+
+The `riscvlint` command scans ELF executables, shared libraries,
+objects and kernel images:
+
+```sh
+./riscvlint /bin/ls
+./riscvlint -m rva23 /bin/ls   # what would rebuilding for RVA23 buy?
+./riscvlint -a lrsc /bin/ls    # also audit the LR/SC loops
+```
 
 Every option has a long name and a one-letter alias, and `riscvlint
 --help` prints the table. The letters shared with armlint and x86lint
 (`-v`, `-i`, `-c`, `-m`, `-a` and `--json`) mean the same thing in all
 three tools, `-r` the same as in x86lint, and so do their long names;
 both of them spell `--function` `-f`, which is why the fusion report is
-`-u`. A value
-follows its option as the next argument or joined with `=`
-(`--assume=rva23`), and options are read wherever they stand among the
-files.
+`-u`. A value follows its option as the next argument or joined with
+`=` (`--assume=rva23`), and options are read wherever they stand among
+the files.
 
-| option | effect |
+| Option | Effect |
 | --- | --- |
 | `-v`, `--verbose` | print each finding with its disassembly |
 | `-q`, `--quiet` | the default; kept for the scripts that passed it |
@@ -156,107 +226,106 @@ files.
 | `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const` or `lrsc` audit |
 | `-h`, `--help` | print this table |
 
-[modes.md](modes.md) names each mode by its letter, which is how the
-examples spell it.
-
-## Selecting the target
-
-`-m <name>` (`--assume`) pins the extensions the checks may assume,
-and may be repeated. Names are either extensions (`zba`, `zbb`,
-`zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas`, `c`) or profiles that
-bundle them
-(`rva20`, `rva22`, `rva23`). `zilx`, `zibi` and `zacas` are the three no
-profile contains, so they only ever arrive by being named -- and the
-checks behind them are the five that want the extension positively
-present rather than merely un-denied.
-
-`-m` replaces what the object declares, in both directions, because both
-are useful and neither is expressible if the flag merely adds to the
-declaration:
-
-```sh
-riscvlint -m rva23 ./app     # what would rebuilding for RVA23 buy me?
-riscvlint -m rva20 ./app     # this is going on rv64gc hardware; stay quiet
-```
-
-Every profile from RVA20 up mandates C, so `-m rva20` silences the Zb
-families and the Zcb check but leaves the base C one on -- rv64gc
-hardware does have the C extension, and an instruction that could be two
-bytes on it still could be.
-
-`rva22` and `rva23` do not expand alike. Zcb missed RVA22's
-ratification window and is mandatory in RVA23U64, so it is the first
-extension gated here that tells the two profiles apart -- and on the
-corpus's one baseline build it is by far the largest difference between
-them. Zfa is mandatory there too, and is the second.
-
-Without `-m`, the arch string decides, and a file that carries none is
-reported as such rather than silently assumed permissive.
-
-## Modes
-
-Besides the lint scan riscvlint makes four reports and three audits,
-each described in [modes.md](modes.md):
-
-| option | reports |
-| --- | --- |
-| [`-i`, `--isa`](modes.md#isa-census--i---isa) | every instruction attributed to the extensions it needs, and the RVA profile they imply |
-| [`-r`, `--registers`](modes.md#register-census--r---registers) | which registers the code names, in what role and encoding width, and what the choice cost in compressed forms |
-| [`-u`, `--fusion`](modes.md#macro-op-fusion--u---fusion) | the adjacent pairs each fusing core would issue as one operation, and the pairs one rewrite from fusing |
-| [`-c`, `--constants`](modes.md#constant-chains--c---constants) | every constant the code materializes, by value and by the instructions it costs |
-| [`-a imm`](modes.md#immediate-misfit-audit--a-imm) | constants whose consumer has an immediate form the value misses |
-| [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
-| [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
-
-## Output
+Pass `-m NAME` (`--assume`), which may be repeated, to pin the
+extensions the checks may assume. It replaces what the object
+declares, in both directions: `-m rva23` asks what rebuilding for
+RVA23 would buy, and `-m rva20` keeps quiet about code bound for
+rv64gc hardware. `zilx`, `zibi` and `zacas` are in no profile and
+arrive only by name. Without `-m` the object's arch attribute decides,
+and a file that carries none is reported as such rather than silently
+assumed permissive. [Selecting the target](design.md#selecting-the-target--m)
+explains how the profiles expand.
 
 By default riscvlint prints a summary: the opportunities by type, most
-frequent first, then a total and the instruction count. `-v` prints
-each opportunity ahead of it, with its rewrite and the instructions it
-covers, and names the containing function where the object has a
-symbol table or Go's function table. `--json` replaces the report with
-one document per input file, each finding keyed by its absolute
-address so that it joins against an execution profile.
+frequent first, then a total and the instruction count:
+
+```console
+$ ./riscvlint /bin/ls      # Debian 13's coreutils
+Optimization opportunities by type:
+      32  instruction compressible to a base C form
+      22  transfer to an unconditional jump
+      14  redundant sign or zero extension
+      10  conditional branch over an unconditional jump
+       9  constant loaded for an equality branch c.beqz could make
+      ...
+
+113 optimization opportunities in 25442 instructions
+```
+
+Pass `-v` to also print each opportunity -- its rewrite and the
+instructions it covers -- ahead of the summary:
+
+```console
+$ ./riscvlint -v /bin/ls
+instruction compressible to a base C form at offset: 0x3bac: -> c.jr (4 -> 2 bytes) (1 instructions)
+  jr t3
+
+conditional branch over an unconditional jump at offset: 0x46d6: -> beq s7, a5, 0x56bc (8 -> 4 bytes) (2 instructions)
+  bne s7, a5, 0x46de
+  j 0x56bc
+...
+```
+
+Where the object has a symbol table or Go's function table, each
+finding also names its containing function, so findings can be
+triaged per function.
+
+Pass `--json` to replace the report with one document per input file,
+each finding keyed by its absolute address so that it joins against an
+execution profile:
+
+```console
+$ ./riscvlint --json /bin/ls
+{"file": "/bin/ls", "arch": "rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0_zicsr2p0_zifencei2p0_zmmul1p0_zaamo1p0_zalrsc1p0", "extensions": "declared",
+  "findings": [
+    {"vaddr": 15276, "check": "instruction compressible to a base C form", "detail": "c.jr (4 -> 2 bytes)", "section": ".plt", "text": ["jr t3"], "length": 4, "bytes": "67000e00"},
+    {"vaddr": 18134, "check": "conditional branch over an unconditional jump", "detail": "beq s7, a5, 0x56bc (8 -> 4 bytes)", "section": ".text", "text": ["bne s7, a5, 0x46de", "j 0x56bc"], "length": 8, "bytes": "6394fb006f00307e"},
+    ...
+  ],
+  "instructions": 25442, "skipped": 0, "opportunities": 113}
+```
+
 [design.md](design.md) describes [the report](design.md#the-report--v---verbose),
 [the document](design.md#--json) and
 [where function names come from](design.md#attribution).
 
-## Exit status
-
-The grep convention, so riscvlint can gate a test suite and CI can tell
-a dirty scan from a broken run:
-
-* **0** -- a clean scan, no opportunities found;
-* **1** -- at least one opportunity found;
-* **2** -- a tool failure: a bad invocation, an unknown `-m` name, an
-  unreadable or malformed file, an allocation failure.
-
-A tool failure outranks a dirty scan, so a run over five binaries one of
-which could not be read exits 2 whatever the other four reported: what
-they found is not the answer to the question that was asked. The `-i`
-census is a description of the file rather than a verdict on it and so
-never returns 1 -- nothing in it is a finding -- but a file it could not
-read is still a 2. The `-r` register census and the `-u` fusion report
-are the same.
-
-An `-a` audit's findings count toward the total like any other, so a
-run that passes it exits 1 whenever the audit found anything to review;
-a suite that gates on a clean run should not pass it.
-
-`make driver-test` covers all three; the snapshot suite cannot, because
-it compares stdout and discards the status.
+The exit status follows the grep convention -- 0 for a clean scan, 1
+when any opportunity is found, 2 on a tool failure (a bad invocation,
+an unknown `-m` name, an unreadable or malformed file) -- so riscvlint
+can gate a compiler test suite and CI can tell a dirty scan from a
+broken run. A failure on any one file outranks what the others found.
+`-a` audit findings set the exit status like any other; the `-i`
+census and the `-r` and `-u` reports are informational and never set it.
 
 ## Design
 
-The checks decode raw encodings rather than Capstone's operand model,
-which reports some operands in a form a range test would misread;
-Capstone decodes the bytes and supplies the register accesses the
-liveness walk reads. Both halves are checked: the decoder sweep holds
-riscvlint's instruction lengths, pure definitions and memory accesses
-to Capstone over every encoding, the compressibility audit holds its
-compressed forms to LLVM's `CompressPat` records, and `tools/rwfuzz`
-runs each rewrite against the original. [design.md](design.md) gives
-the argument.
+riscvlint is a peephole analyzer: it decodes each RISC-V instruction
+from its encoding and matches it, or a short window of nearby
+instructions, against a table of checks. Soundness comes before recall,
+since a wrong rewrite is worse than a missed one, so every check errs
+toward false negatives.
+
+* The checks decode raw encodings rather than Capstone's operand model,
+  which reports some operands in a form a range test would misread;
+  Capstone supplies the register accesses the liveness walk reads.
+* A window ends at a side entry: no check reads a value across a branch
+  into the middle of a region, and a finding is withdrawn when a branch
+  lands inside it.
+* A rewrite that deletes a register write is reported only when the
+  consumer overwrites it or a bounded walk proves it dead on every
+  path; an exhausted
+  budget, an indirect jump, a branch out of the section or a call that
+  might read it counts as live.
+* A rewrite that needs an extension is reported only where the object's
+  arch attribute, or `-m`, allows it.
+* Findings are opportunities, not guaranteed speedups: each check's
+  entry in [checks.md](checks.md) says what its rewrite saves.
+* A sweep of every encoding holds riscvlint's instruction lengths, pure
+  definitions and memory accesses to Capstone's; the compressibility
+  audit holds its compressed forms to LLVM's `CompressPat` records; and
+  `make rwfuzz-test` runs every finding's rewrite against the original.
+
+[design.md](design.md) gives the full argument and the test layers.
 
 ## Tools
 
@@ -264,7 +333,7 @@ the argument.
 with `make tools`. [tools.md](tools.md) describes each, and the
 [corpus](tools.md#corpus) the figures here and in TODO.md come from.
 
-| tool | does |
+| Tool | Does |
 | --- | --- |
 | `candscan` | sizes a candidate check with the check's own preconditions and liveness walk |
 | `pairscan` | counts adjacent-instruction pairs by normalized shape |

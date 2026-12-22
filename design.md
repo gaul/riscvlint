@@ -1,8 +1,9 @@
 # riscvlint design
 
 How the checks decode, what the report and the `--json` document
-carry, where function names come from, and the tests that hold the
-decoders to Capstone and LLVM.
+carry, where function names come from, how `-m` selects the target,
+and the tests, including the two that hold the decoders to Capstone
+and LLVM.
 
 ## Decoding
 
@@ -254,7 +255,70 @@ libLLVM covering 16.9 MB of a 51.9 MB `.text`, so it would name about a
 third of the findings and leave the rest looking like they belong to
 whichever export preceded them.
 
+## Selecting the target (`-m`)
+
+`-m <name>` (`--assume`) pins the extensions the checks may assume,
+and may be repeated. Names are either extensions (`zba`, `zbb`,
+`zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas`, `c`) or profiles that
+bundle them
+(`rva20`, `rva22`, `rva23`). `zilx`, `zibi` and `zacas` are the three no
+profile contains, so they only ever arrive by being named -- and the
+checks behind them are the five that want the extension positively
+present rather than merely un-denied.
+
+`-m` replaces what the object declares, in both directions, because both
+are useful and neither is expressible if the flag merely adds to the
+declaration:
+
+```sh
+riscvlint -m rva23 ./app     # what would rebuilding for RVA23 buy me?
+riscvlint -m rva20 ./app     # this is going on rv64gc hardware; stay quiet
+```
+
+Every profile from RVA20 up mandates C, so `-m rva20` silences the Zb
+families and the Zcb check but leaves the base C one on -- rv64gc
+hardware does have the C extension, and an instruction that could be two
+bytes on it still could be.
+
+`rva22` and `rva23` do not expand alike. Zcb missed RVA22's
+ratification window and is mandatory in RVA23U64, so it is the first
+extension gated here that tells the two profiles apart -- and on the
+corpus's one baseline build it is by far the largest difference between
+them. Zfa is mandatory there too, and is the second.
+
+Without `-m`, the arch string decides, and a file that carries none is
+reported as such rather than silently assumed permissive.
+
 ## Tests
+
+`make test` runs the unit suite, `make integration-test` the snapshot
+fixtures under `fixtures/`, `make driver-test` the driver's exit
+statuses and verbosity default, `make json-test` the `--json` document,
+`make gopclntab-test` the Go function-table parser, and `make tools`
+the mining utilities. `scripts/check_table.py` regenerates
+TODO.md's per-check table from a corpus scan, and `--check` makes it say
+whether the committed one is stale. Every shell suite exits 2 rather
+than 0 when it cannot find a clang that targets riscv64 -- and, for the
+linked fixtures, an lld that can link it -- so a missing toolchain
+cannot pass by testing nothing.
+
+CI (`.github/workflows/ci.yml`) runs those suites on x86-64 and arm64
+Ubuntu and in a Fedora container, and the
+[decoder sweep](#the-exhaustive-decoder-sweep), none of which needs
+RISC-V hardware. `tools/rwfuzz` does, and GitHub hosts no
+RISC-V runners, so CI cross-builds it and runs `make rwfuzz-test` under
+qemu-user:
+
+```sh
+make CC=riscv64-linux-gnu-gcc AR=riscv64-linux-gnu-ar \
+    CAPSTONE_PREFIX=/path/to/riscv64/install tools/rwfuzz
+QEMU_LD_PREFIX=/usr/riscv64-linux-gnu \
+    RWFUZZ_EXEC="qemu-riscv64 -cpu max" make rwfuzz-test
+```
+
+`scripts/build_capstone.sh` builds the pinned Capstone as the README's
+[Building](README.md#building) section does, for the host or, given
+cmake cross arguments, riscv64.
 
 Two tests check riscvlint's own decoding against an oracle rather
 than a fixture: Capstone for the raw decoders, LLVM's `CompressPat`

@@ -2,7 +2,7 @@
 
 The reports riscvlint makes besides the lint scan: four that
 replace or join it, and three audits that report review items rather
-than rewrites. The [README](README.md#modes) lists them.
+than rewrites. The [README](README.md#checks) lists them.
 
 ## ISA census (`-i`, `--isa`)
 
