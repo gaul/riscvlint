@@ -1375,6 +1375,36 @@ indirect calls and judged 950,718 returns.
 Not yet done: armlint's `.eh_frame` check, which holds the unwind
 tables to the prologues, and the floating-point registers.
 
+## Shrink-wrap audit, as `-a shrinkwrap` measures it  [implemented]
+
+armlint's audit: a return that some path from the entry reaches
+having saved one of s1-s11 and used none of them; see
+[modes.md](modes.md#shrink-wrap-audit--a-shrinkwrap). 30,594 returns
+in 30,362 functions over the corpus as it is now fetched, 108,171,106
+instructions, naming 93,250 registers -- each an `sd` and an `ld`,
+RV64 having no store pair. libxul.so is 17,742 of them, 499 per
+million instructions; Qt6Core is 21 per million and Go, which keeps
+no register across a call, none. Fourteen read by hand, all real.
+
+The first version, a probe outside the tree, reported 29,945 and
+differed in two ways the corpus showed mattered:
+
+* *A block reached from outside the region.* Started as nothing known,
+  it emptied the saved set wherever it joined a path from the entry,
+  and a jump table's targets join many exits: 756 findings more when
+  it constrains nothing instead, and those read were real -- among
+  them the fd function that saves s0-s11 for an empty slice.
+* *s0 as a base.* Counting every access through s0 as a save or
+  restore took `mv s0,a0 ; ld s1,0(s0)` in libmozsqlite3 for a
+  restore. s0 is a base now only after `addi s0,sp,K` on every path.
+
+With those, and a path ended at a write of sp by other than an
+immediate, the probe's 30,701 (29,945 and the 756) became the
+audit's 30,594.
+
+Not yet done: fs0-fs11, exits by tail call, and the weight of the
+early path, which needs a profile per branch rather than per return.
+
 ## Measured and rejected
 
 Worth recording so nobody re-derives them from intuition.

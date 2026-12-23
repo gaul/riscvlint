@@ -93,7 +93,7 @@ what got written.
 
 </details>
 
-Besides the lint scan riscvlint makes five reports and four audits,
+Besides the lint scan riscvlint makes five reports and five audits,
 each described in [modes.md](modes.md):
 
 | Mode | Reports |
@@ -107,6 +107,7 @@ each described in [modes.md](modes.md):
 | [`-a const`](modes.md#constant-audit--a-const) | constants whose consumer has an immediate form that would have held them |
 | [`-a lrsc`](modes.md#lrsc-audit--a-lrsc) | LR/SC retry loops outside the constrained form the spec guarantees will succeed |
 | [`-a correctness`](modes.md#correctness-audit--a-correctness) | code suspected wrong: a register read after an indirect call left it undefined, and a return that leaves sp or a saved register wrong |
+| [`-a shrinkwrap`](modes.md#shrink-wrap-audit--a-shrinkwrap) | returns reached on a path that saved callee-saved registers and used none: the saves a shrink-wrapping compiler would have moved past the branch |
 
 ## Building
 
@@ -229,7 +230,7 @@ the files.
 | `--json` | the findings as a JSON document on stdout |
 | `-m EXT`, `--assume EXT` | the target has EXT: `zba`, `zbb`, `zbs`, `zcb`, `zfa`, `zilx`, `zibi`, `zacas` or `c`; `rva20`, `rva22` and `rva23` name a profile |
 | `--debug-dir DIR` | where separate debug files live, for a binary whose arch attributes are there (default `/usr/lib/debug`; empty for none) |
-| `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const`, `lrsc` or `correctness` audit |
+| `-a AUDIT`, `--enable AUDIT` | also run the `imm`, `const`, `lrsc`, `correctness` or `shrinkwrap` audit |
 | `-h`, `--help` | print this table |
 
 Pass `-m NAME` (`--assume`), which may be repeated, to pin the

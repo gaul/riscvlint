@@ -7468,6 +7468,169 @@ static void test_lrsc_audit(csh handle)
 #undef RET
 }
 
+// ---- the shrink-wrap audit ----
+
+// check_shrinkwrap_audit over `code` at 0x1000 with `audits` and, for
+// `go`, Go's register convention, as the driver sets them: how many
+// returns it reports, and the first.
+static int run_shrinkwrap(csh handle, const uint8_t *code, size_t len,
+                          unsigned audits, bool go, riscvlint_finding *out)
+{
+    static uint8_t buf[256];
+    memcpy(buf, code, len);
+    riscvlint_state *state = riscvlint_state_create();
+    if (!state) return -1;
+    riscvlint_state_set_audits(state, audits);
+    riscvlint_state_set_go(state, go);
+    int fired = 0;
+    if (riscvlint_state_set_section(state, handle, buf, len, 0x1000)) {
+        cs_insn *insn = cs_malloc(handle);
+        const uint8_t *p = buf;
+        size_t remain = len;
+        uint64_t addr = 0x1000;
+        while (insn && remain >= 2 &&
+               cs_disasm_iter(handle, &p, &remain, &addr, insn)) {
+            riscvlint_finding f;
+            memset(&f, 0, sizeof f);
+            if (check_shrinkwrap_audit(state, insn, &f)) {
+                if (out && !fired) *out = f;
+                fired++;
+            }
+        }
+        if (insn) cs_free(insn, 1);
+    }
+    riscvlint_state_destroy(state);
+    return fired;
+}
+
+static void test_shrinkwrap_audit(csh handle)
+{
+    const unsigned SW = RISCVLINT_AUDIT_SHRINKWRAP;
+    riscvlint_finding f;
+    unsigned a = 0;
+    CHECK(riscvlint_parse_audit_name("shrinkwrap", &a) && a == SW);
+
+    // Encodings from llvm-mc -triple=riscv64 -mattr=+c -show-encoding.
+#define SW_SAVE2 0x01, 0x11,      /* addi sp,sp,-32 */ \
+                 0x06, 0xec,      /* sd ra,24(sp) */ \
+                 0x26, 0xe8,      /* sd s1,16(sp) */ \
+                 0x4a, 0xe4       /* sd s2,8(sp) */
+#define SW_USE2  0xaa, 0x84,      /* mv s1,a0 */ \
+                 0x2e, 0x89,      /* mv s2,a1 */ \
+                 0x33, 0x85, 0x24, 0x01   /* add a0,s1,s2 */
+#define SW_REST2 0xe2, 0x60,      /* ld ra,24(sp) */ \
+                 0xc2, 0x64,      /* ld s1,16(sp) */ \
+                 0x22, 0x69,      /* ld s2,8(sp) */ \
+                 0x05, 0x61       /* addi sp,sp,32 */
+#define SW_RET   0x82, 0x80       /* ret */
+
+    // s1 and s2 saved, then an exit on a0 == 0 that uses neither.
+    static const uint8_t early[] = {
+        SW_SAVE2, 0x09, 0xc5,     // beqz a0,.Lout
+        SW_USE2, SW_REST2, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, early, sizeof early, SW, false, &f) == 1);
+    CHECK(f.address == 0x101a && f.insn_count == 1);
+    CHECK(strcmp(f.title, "callee-saved registers saved on a path that uses "
+                          "none (shrink-wrap audit)") == 0);
+    CHECK(strcmp(f.replacement, "a path from the entry at 0x1000 saves s1, "
+                                "s2 and uses none of them") == 0);
+    CHECK(run_shrinkwrap(handle, early, sizeof early,
+                         RISCVLINT_AUDIT_CORRECTNESS, false, &f) == 0);
+    // Go keeps no register across a call, so it saves none.
+    CHECK(run_shrinkwrap(handle, early, sizeof early, SW, true, &f) == 0);
+
+    // Shrink-wrapped: the exit comes first and saves nothing.
+    static const uint8_t wrapped[] = {
+        0x09, 0xcd,               // beqz a0,.Lret
+        SW_SAVE2, SW_USE2, SW_REST2, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, wrapped, sizeof wrapped, SW, false, &f) == 0);
+
+    // Every path names s1, though only one uses s2.
+    static const uint8_t named[] = {
+        SW_SAVE2, 0xaa, 0x84,     // mv s1,a0
+        0x01, 0xc5,               // beqz a0,.Lout
+        0x2e, 0x89, 0x33, 0x85, 0x24, 0x01, SW_REST2, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, named, sizeof named, SW, false, &f) == 0);
+
+    // Saved and restored through the frame pointer.
+    static const uint8_t fp[] = {
+        0x01, 0x11,               // addi sp,sp,-32
+        0x06, 0xec,               // sd ra,24(sp)
+        0x22, 0xe8,               // sd s0,16(sp)
+        0x00, 0x10,               // addi s0,sp,32
+        0x23, 0x34, 0x94, 0xfe,   // sd s1,-24(s0)
+        0x19, 0xc1,               // beqz a0,.Lout
+        0xaa, 0x84,               // mv s1,a0
+        0x26, 0x85,               // mv a0,s1
+        0x83, 0x34, 0x84, 0xfe,   // .Lout: ld s1,-24(s0)
+        0xe2, 0x60,               // ld ra,24(sp)
+        0x42, 0x64,               // ld s0,16(sp)
+        0x05, 0x61, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, fp, sizeof fp, SW, false, &f) == 1);
+    CHECK(f.address == 0x101c);
+    CHECK(strcmp(f.replacement, "a path from the entry at 0x1000 saves s1 "
+                                "and uses it nowhere") == 0);
+    // s0 an ordinary register: storing s1 through it is a use.
+    uint8_t nofp[sizeof fp];
+    memcpy(nofp, fp, sizeof fp);
+    nofp[6] = 0x32;               // mv s0,a2
+    nofp[7] = 0x84;
+    CHECK(run_shrinkwrap(handle, nofp, sizeof nofp, SW, false, &f) == 0);
+
+    // A call on the path and a return with no epilogue after it, which
+    // may be the next function's: not judged. With one: reported, the
+    // stores to s1 being wasted whatever the call needs.
+    static const uint8_t call[] = {
+        0x41, 0x11,               // addi sp,sp,-16
+        0x06, 0xe4,               // sd ra,8(sp)
+        0x26, 0xe0,               // sd s1,0(sp)
+        0x19, 0xc1,               // beqz a0,.Lx
+        0xaa, 0x84,               // mv s1,a0
+        0x26, 0x85,               // mv a0,s1
+        0xef, 0x00, 0x00, 0x40,   // .Lx: jal ra,.+1024
+        SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, call, sizeof call, SW, false, &f) == 0);
+    static const uint8_t callepi[] = {
+        0x41, 0x11, 0x06, 0xe4, 0x26, 0xe0, 0x19, 0xc1, 0xaa, 0x84,
+        0x26, 0x85, 0xef, 0x00, 0x00, 0x40,
+        0xa2, 0x60,               // ld ra,8(sp)
+        0x82, 0x64,               // ld s1,0(sp)
+        0x41, 0x01,               // addi sp,sp,16
+        SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, callepi, sizeof callepi, SW, false, &f) == 1);
+    CHECK(f.address == 0x1016);
+
+    // A stack switched, or millicode called through t0, before the exit.
+    static const uint8_t moved[] = {
+        SW_SAVE2, 0x2a, 0x81,     // mv sp,a0
+        0x09, 0xc5, SW_USE2, SW_REST2, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, moved, sizeof moved, SW, false, &f) == 0);
+    static const uint8_t milli[] = {
+        SW_SAVE2, 0xe7, 0x82, 0x02, 0x00,   // jalr t0,0(t0)
+        0x09, 0xc5, SW_USE2, SW_REST2, SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, milli, sizeof milli, SW, false, &f) == 0);
+
+    // No branch and a few instructions: perhaps an outlined fragment.
+    static const uint8_t frag[] = {
+        0x41, 0x11, 0x26, 0xe0,   // addi sp,sp,-16 ; sd s1,0(sp)
+        0x82, 0x64, 0x41, 0x01,   // ld s1,0(sp) ; addi sp,sp,16
+        SW_RET,
+    };
+    CHECK(run_shrinkwrap(handle, frag, sizeof frag, SW, false, &f) == 0);
+#undef SW_SAVE2
+#undef SW_USE2
+#undef SW_REST2
+#undef SW_RET
+}
+
 // check_release_run: values popped one at a time, the push run read
 // backwards.
 static void test_release_run(csh handle)
@@ -8215,6 +8378,7 @@ int main(void)
     test_not_logic_fold(handle);
     test_imm_audits(handle);
     test_lrsc_audit(handle);
+    test_shrinkwrap_audit(handle);
     test_release_run(handle);
     test_release_reserve(handle);
     test_copy_for_reader(handle);

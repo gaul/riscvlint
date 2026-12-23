@@ -585,12 +585,14 @@ relocation, so its loads are counted as waiting on the linker.
 the target can run, so that a rewrite may use it; `-a` opts into a
 report about the code that proposes no rewrite. Every audit finding is
 a review item rather than a missed fold -- nothing at the site can be
-respelled. For two of the four the review item is a constant, so the
+respelled. For two of the five the review item is a constant, so the
 summary tallies them by value, most frequent first, and those tables
 are the report. Those two are armlint's `-a imm` and `-a const`. The
 third, `-a lrsc`, is RISC-V's own and is about correctness rather than
 cost, and so is the fourth, `-a correctness`, armlint's audit of code
-suspected wrong. armlint's PAC audit has no RISC-V shape.
+suspected wrong. The fifth, armlint's `-a shrinkwrap`, is about cost
+again: saves that a path pays for and never uses. armlint's PAC audit
+has no RISC-V shape.
 
 Audit findings count toward the total and the exit status like any
 other, so a test suite that gates on a clean run should not pass `-a`.
@@ -832,3 +834,111 @@ judged.
 shape that must not be one. Not covered: the floating-point
 registers, a read or a return on a path that joins another, a tail
 call, and `.eh_frame`, which armlint's audit also holds to the code.
+
+### Shrink-wrap audit (`-a shrinkwrap`)
+
+`-a shrinkwrap` reports a return that some path from its function's
+entry reaches having saved callee-saved registers and used none of
+them: armlint's audit. A compiler that shrink-wraps puts the saves
+after the branch that takes that path; where it does not, the path
+runs a store and a load for each register, and they do nothing. RV64
+has no store pair -- Zilsd is RV32's, and Zcmp is in no RVA profile --
+so each register costs an `sd` and an `ld` of its own, where on
+AArch64 an unused register can share a needed one's `stp`.
+
+```
+early:
+	addi	sp, sp, -32
+	sd	ra, 24(sp)
+	sd	s1, 16(sp)		# saved here
+	sd	s2, 8(sp)
+	sd	s3, 0(sp)
+	beqz	a0, 1f			# and this path uses none of them
+	mv	s1, a0
+	...
+1:
+	ld	ra, 24(sp)
+	ld	s1, 16(sp)
+	ld	s2, 8(sp)
+	ld	s3, 0(sp)
+	addi	sp, sp, 32
+	ret				# reported
+```
+
+```
+callee-saved registers saved on a path that uses none (shrink-wrap audit) at offset: 0x26 <early+0x26>: -> a path from the entry at 0x0 saves s1-s3 and uses none of them (1 instructions)
+  ret 
+```
+
+* The registers judged are s1-s11. A read counts as a use as much as
+  a write; the stores through sp or s0 that save and the loads that
+  restore do not. s0 is a base only where every path there set it
+  with `addi s0,sp,K`; anywhere else it is an ordinary register, and
+  a store of s1 through it is a use. s0 itself is not judged, as
+  armlint does not judge x29: a frame pointer is kept whether the
+  path needs one or not.
+* The registers named are those every path from the entry to the
+  return has stored, so a function already shrink-wrapped, whose
+  early path saves nothing, is not reported, and where some saves
+  come before the branch and some after, as GCC's separate
+  shrink-wrapping places them, only those before are named. A
+  function that saves registers and uses them on no path at all is
+  reported at each return.
+* A forward dataflow over each region between function starts -- the
+  symbol tables', the unwind tables' and each call's target -- on the
+  blocks the vector-configuration checks use. A block reached from
+  somewhere the region does not show, a jump table's target say,
+  constrains nothing: no path from the entry starts there.
+* A path ends, reporting nothing, at a jump through a register, a
+  trap, a call linked through anything but ra -- millicode, such as
+  `-msave-restore`'s, which saves registers itself -- and a write of
+  sp by anything but `addi sp,sp,K` or `addi sp,s0,K`: a context
+  switch stores every callee-saved register and loads another stack.
+  A return reached past a call with no part of an epilogue since is
+  not judged, the call perhaps one that does not return and the
+  return the next function's.
+* Left out as armlint leaves them out: a function a branch from
+  another enters past its start, and one with no branch and at most
+  64 instructions, which may be an outlined fragment. Go keeps no
+  register across a call but ra, so where the file has Go's function
+  table nothing is judged.
+* The early path may still need the frame: when it calls, ra must be
+  saved, and only the callee-saved stores are wasted. The finding is
+  a review item and has no rewrite. Whether moving the saves pays
+  depends on how often the path runs, which a profile answers and the
+  code does not; many such paths are error exits.
+  [`weigh_findings.py`](tools.md#ranking-findings-by-a-profile)
+  weighs a finding by the samples on its return, which every path
+  there shares, so the weight bounds the early path's from above.
+
+Over the [corpus](tools.md#corpus) as `tools/fetch_corpus.py` now
+fetches it:
+
+| object | instructions | findings | functions | registers | per million |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `libxul.so` (Debian) | 35,560,763 | 17,742 | 17,527 | 46,728 | 499 |
+| 8 other Firefox objects | 1,647,199 | 608 | 606 | 2,952 | 369 |
+| 6 Rust binaries (Ubuntu) | 3,776,695 | 1,144 | 1,132 | 3,809 | 303 |
+| `libLLVM.so.22.1` (Debian) | 17,411,179 | 4,971 | 4,971 | 16,482 | 286 |
+| `libLLVM.so.20.1` (Ubuntu) | 16,893,142 | 3,020 | 3,020 | 11,560 | 179 |
+| `libLLVM.so.22.1` (Ubuntu) | 17,616,540 | 3,089 | 3,089 | 11,655 | 175 |
+| `libQt6Core.so.6` (Ubuntu) | 955,382 | 20 | 17 | 64 | 21 |
+| 12 Go binaries | 14,310,206 | 0 | 0 | 0 | 0 |
+| all | 108,171,106 | 30,594 | 30,362 | 93,250 | 283 |
+
+"Registers" counts each finding's, so the paths reported run 186,500
+memory operations that do nothing, 3.05 registers' worth each. armlint
+counts 18,095 in 29.2M AArch64 instructions of a libxul.so, against
+17,742 in 35.6M here: about as many, but here no register rides in
+another's store. The
+two libLLVM 22 builds are one release and differ by 63% per
+instruction, Debian's ahead, but they differ in compiler as well as in
+`-march` (see [the libllvm22 pair](tools.md#the-libllvm22-pair)), so
+the gap is not attributed. Every finding read by hand was real:
+fourteen, from fd, ripgrep, libmozsqlite3, Debian's libLLVM 22,
+libxul and Qt6Core. One is an empty-slice exit in fd that saves
+s0-s11 and sets up a frame pointer before the branch that skips all
+of it. `fixtures/shrinkwrap.s` holds three findings -- the saves
+before the branch, separate shrink-wrapping, the frame pointer -- and
+four shapes that must not be one. Not judged: the floating-point
+registers fs0-fs11, and exits by tail call.

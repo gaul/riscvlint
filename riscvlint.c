@@ -1349,6 +1349,12 @@ struct riscvlint_state {
     // the vsetvli it found redundant, and loop-invariant.
     bool vcfg_done;
     uint8_t *vcfg_same, *vcfg_hoist;
+    // check_shrinkwrap_audit's dataflow, likewise: the returns it
+    // reports, by address, each with its function's entry and the
+    // registers saved for nothing.
+    bool swrap_done;
+    struct rvl_swrap { uint64_t addr, entry; uint32_t regs; } *swrap;
+    size_t nswrap, swrap_cap;
     struct rvl_edge { uint64_t site, target; } *edges;
     size_t nedges;
     bool edges_lost;
@@ -1493,6 +1499,7 @@ void riscvlint_state_destroy(riscvlint_state *state)
     free(state->entries);
     free(state->vcfg_same);
     free(state->vcfg_hoist);
+    free(state->swrap);
     free(state->edges);
     free(state->starts);
     free(state->nonjump);
@@ -1627,11 +1634,15 @@ bool riscvlint_state_set_section_data(riscvlint_state *state, csh handle,
     free(state->entries);
     free(state->vcfg_same);
     free(state->vcfg_hoist);
+    free(state->swrap);
     free(state->starts);
     free(state->nonjump);
     state->entries = NULL;
     state->vcfg_same = state->vcfg_hoist = NULL;
     state->vcfg_done = false;
+    state->swrap = NULL;
+    state->nswrap = state->swrap_cap = 0;
+    state->swrap_done = false;
     state->targets = NULL;
     state->relocs = NULL;
     state->data = NULL;
@@ -2017,6 +2028,10 @@ bool riscvlint_parse_audit_name(const char *name, unsigned *audits)
     }
     if (strcmp(name, "lrsc") == 0) {
         *audits = RISCVLINT_AUDIT_LRSC;
+        return true;
+    }
+    if (strcmp(name, "shrinkwrap") == 0) {
+        *audits = RISCVLINT_AUDIT_SHRINKWRAP;
         return true;
     }
     return false;
@@ -10006,6 +10021,142 @@ out:
     free(rout);
 }
 
+// ---- a region's blocks ----
+
+// One instruction of a region, as the blocks are cut from it.
+typedef struct {
+    uint64_t addr;
+    uint8_t len, flow;  // VFLOW_*
+} rgn_insn;
+
+// The blocks of one region between function starts and the edges
+// between them, which the forward dataflows over a region -- the vector
+// configuration's and the shrink-wrap audit's -- iterate on.
+typedef struct {
+    size_t nb;
+    size_t *bstart;     // nb + 1: each block's first instruction, then n
+    bool *entry;        // reached from somewhere this region does not show
+    size_t *pstart;     // nb + 1: block b's predecessors are preds[pstart[b]]
+    size_t *preds;      // up to, not including, preds[pstart[b + 1]]
+} rgn_cfg;
+
+// The first of `edges`, sorted by vcfg_edge_cmp, whose target is at or
+// after `t`.
+static size_t rgn_edge_from(const vcfg_edge *edges, size_t nedges,
+                            uint64_t t)
+{
+    vcfg_edge key = {t, 0};
+    size_t l = 0, h = nedges;
+    while (l < h) {
+        size_t m = (l + h) / 2;
+        if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
+        else h = m;
+    }
+    return l;
+}
+
+static void rgn_cfg_free(rgn_cfg *g)
+{
+    free(g->bstart);
+    free(g->entry);
+    free(g->pstart);
+    free(g->preds);
+    memset(g, 0, sizeof *g);
+}
+
+// The blocks of the n instructions in [lo, hi), and their predecessors
+// within it, from the section's direct branches and jumps in `edges`.
+// A leader is the region's start, an instruction after a transfer or a
+// gap, and anything something else reaches. A block is an entry, whose
+// state the region cannot know, where the region starts, at a jump
+// label, where a branch from outside lands, where something no edge
+// names reaches -- a call, a table -- and where nothing in the region
+// falls or branches into it. False when out of memory.
+static bool rgn_cfg_build(const riscvlint_state *state, const rgn_insn *ins,
+                          size_t n, uint64_t lo, uint64_t hi,
+                          const vcfg_edge *edges, size_t nedges, rgn_cfg *g)
+{
+    memset(g, 0, sizeof *g);
+    g->bstart = calloc(n + 1, sizeof *g->bstart);
+    g->entry = calloc(n, sizeof *g->entry);
+    g->pstart = calloc(n + 1, sizeof *g->pstart);
+    size_t *npred = calloc(n + 1, sizeof *npred);
+    if (!g->bstart || !g->entry || !g->pstart || !npred) goto fail;
+
+    size_t nb = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t a = ins[i].addr;
+        size_t unit = (size_t)(a - state->vaddr) / 2;
+        bool lead = i == 0 || ins[i - 1].flow != VFLOW_NEXT ||
+                    ins[i - 1].addr + ins[i - 1].len != a ||
+                    bit_test(state->targets, unit) ||
+                    bit_test(state->toggles, unit);
+        if (!lead) {
+            size_t l = rgn_edge_from(edges, nedges, a);
+            lead = l < nedges && edges[l].target == a;
+        }
+        if (lead) g->bstart[nb++] = i;
+    }
+    g->bstart[nb] = n;
+    g->nb = nb;
+
+    // Predecessors, as block indices, counted then filled.
+    size_t total = 0;
+    for (size_t b = 0; b < nb; b++) {
+        uint64_t a = ins[g->bstart[b]].addr;
+        size_t unit = (size_t)(a - state->vaddr) / 2;
+        if (b == 0 || bit_test(state->toggles, unit)) g->entry[b] = true;
+        size_t cnt = 0;
+        if (b > 0) {
+            const rgn_insn *last = &ins[g->bstart[b] - 1];
+            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
+                last->addr + last->len == a)
+                cnt++;
+        }
+        bool any = false;
+        for (size_t e = rgn_edge_from(edges, nedges, a);
+             e < nedges && edges[e].target == a; e++) {
+            any = true;
+            if (edges[e].site < lo || edges[e].site >= hi) g->entry[b] = true;
+            else cnt++;
+        }
+        if (bit_test(state->targets, unit) && !any) g->entry[b] = true;
+        if (cnt == 0) g->entry[b] = true;
+        npred[b] = cnt;
+        total += cnt;
+    }
+    g->preds = calloc(total ? total : 1, sizeof *g->preds);
+    if (!g->preds) goto fail;
+    for (size_t b = 0; b < nb; b++) g->pstart[b + 1] = g->pstart[b] + npred[b];
+    memset(npred, 0, (n + 1) * sizeof *npred);
+    for (size_t b = 0; b < nb; b++) {
+        uint64_t a = ins[g->bstart[b]].addr;
+        if (b > 0) {
+            const rgn_insn *last = &ins[g->bstart[b] - 1];
+            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
+                last->addr + last->len == a)
+                g->preds[g->pstart[b] + npred[b]++] = b - 1;
+        }
+        for (size_t e = rgn_edge_from(edges, nedges, a);
+             e < nedges && edges[e].target == a; e++) {
+            if (edges[e].site < lo || edges[e].site >= hi) continue;
+            size_t l = 0, h = nb;
+            while (h - l > 1) {
+                size_t m = (l + h) / 2;
+                if (ins[g->bstart[m]].addr <= edges[e].site) l = m;
+                else h = m;
+            }
+            g->preds[g->pstart[b] + npred[b]++] = l;
+        }
+    }
+    free(npred);
+    return true;
+fail:
+    free(npred);
+    rgn_cfg_free(g);
+    return false;
+}
+
 static void vcfg_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
                         const vcfg_edge *edges, size_t nedges)
 {
@@ -10014,11 +10165,10 @@ static void vcfg_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
         if (bit_test(state->starts, (size_t)(a - state->vaddr) / 2)) n++;
     if (n == 0 || n > VCFG_REGION_MAX) return;
     vcfg_op *ops = calloc(n, sizeof *ops);
-    size_t *bstart = calloc(n + 1, sizeof *bstart);
-    bool *entry = calloc(n, sizeof *entry);
+    rgn_insn *ins = calloc(n, sizeof *ins);
     vcfg_state *in = calloc(n, sizeof *in), *out = calloc(n, sizeof *out);
-    size_t *npred = calloc(n + 1, sizeof *npred);
-    if (!ops || !bstart || !entry || !in || !out || !npred) goto done;
+    rgn_cfg g = {0};
+    if (!ops || !ins || !in || !out) goto done;
 
     // Decode, and stop at a jump whose target is a register.
     size_t k = 0;
@@ -10075,116 +10225,20 @@ static void vcfg_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
         prev = a;
     }
     n = k;
-
-    // Blocks. A leader is the region's start, an instruction after a
-    // transfer or a gap, and anything something else reaches.
-    size_t nb = 0;
-    for (size_t i = 0; i < n; i++) {
-        uint64_t a = ops[i].addr;
-        size_t unit = (size_t)(a - state->vaddr) / 2;
-        bool lead = i == 0 || ops[i - 1].flow != VFLOW_NEXT ||
-                    ops[i - 1].addr + ops[i - 1].len != a ||
-                    bit_test(state->targets, unit) ||
-                    bit_test(state->toggles, unit);
-        if (!lead) {
-            vcfg_edge key = {a, 0};
-            size_t l = 0, h = nedges;
-            while (l < h) {
-                size_t m = (l + h) / 2;
-                if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
-                else h = m;
-            }
-            lead = l < nedges && edges[l].target == a;
-        }
-        if (lead) bstart[nb++] = i;
-    }
-    bstart[nb] = n;
-
-    // Predecessors, as block indices, counted then filled.
-    #define VCFG_BLOCK_OF(addr_, out_) do { \
-        size_t l_ = 0, h_ = nb; \
-        while (h_ - l_ > 1) { \
-            size_t m_ = (l_ + h_) / 2; \
-            if (ops[bstart[m_]].addr <= (addr_)) l_ = m_; else h_ = m_; \
-        } \
-        (out_) = l_; \
-    } while (0)
-    size_t total = 0;
-    for (size_t b = 0; b < nb; b++) {
-        size_t i = bstart[b];
-        uint64_t a = ops[i].addr;
-        size_t unit = (size_t)(a - state->vaddr) / 2;
-        if (b == 0 || bit_test(state->toggles, unit)) entry[b] = true;
-        size_t cnt = 0;
-        if (b > 0) {
-            const vcfg_op *last = &ops[bstart[b] - 1];
-            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
-                last->addr + last->len == a)
-                cnt++;
-        }
-        bool any = false;
-        vcfg_edge key = {a, 0};
-        size_t l = 0, h = nedges;
-        while (l < h) {
-            size_t m = (l + h) / 2;
-            if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
-            else h = m;
-        }
-        for (size_t e = l; e < nedges && edges[e].target == a; e++) {
-            any = true;
-            if (edges[e].site < lo || edges[e].site >= hi) entry[b] = true;
-            else cnt++;
-        }
-        // Reached by something this pass cannot name: a call, a jump
-        // label, a table.
-        if (bit_test(state->targets, unit) && !any) entry[b] = true;
-        if (cnt == 0) entry[b] = true;
-        npred[b] = cnt;
-        total += cnt;
-    }
-    size_t *pstart = calloc(nb + 1, sizeof *pstart);
-    size_t *preds = calloc(total ? total : 1, sizeof *preds);
-    if (!pstart || !preds) {
-        free(pstart);
-        free(preds);
-        goto done;
-    }
-    for (size_t b = 0; b < nb; b++) pstart[b + 1] = pstart[b] + npred[b];
-    memset(npred, 0, (nb + 1) * sizeof *npred);
-    for (size_t b = 0; b < nb; b++) {
-        uint64_t a = ops[bstart[b]].addr;
-        if (b > 0) {
-            const vcfg_op *last = &ops[bstart[b] - 1];
-            if ((last->flow == VFLOW_NEXT || last->flow == VFLOW_BRANCH) &&
-                last->addr + last->len == a)
-                preds[pstart[b] + npred[b]++] = b - 1;
-        }
-        vcfg_edge key = {a, 0};
-        size_t l = 0, h = nedges;
-        while (l < h) {
-            size_t m = (l + h) / 2;
-            if (vcfg_edge_cmp(&edges[m], &key) < 0) l = m + 1;
-            else h = m;
-        }
-        for (size_t e = l; e < nedges && edges[e].target == a; e++) {
-            if (edges[e].site < lo || edges[e].site >= hi) continue;
-            size_t pb;
-            VCFG_BLOCK_OF(edges[e].site, pb);
-            preds[pstart[b] + npred[b]++] = pb;
-        }
-    }
-    #undef VCFG_BLOCK_OF
+    for (size_t i = 0; i < n; i++)
+        ins[i] = (rgn_insn){ops[i].addr, ops[i].len, ops[i].flow};
+    if (!rgn_cfg_build(state, ins, n, lo, hi, edges, nedges, &g)) goto done;
 
     // To a fixed point, in address order, which most edges follow.
     bool settled = false;
     for (int pass = 0; pass < VCFG_PASSES && !settled; pass++) {
         settled = true;
-        for (size_t b = 0; b < nb; b++) {
-            vcfg_state s = entry[b] ? VCFG_BOTTOM : (vcfg_state){0};
-            for (size_t p = pstart[b]; p < pstart[b + 1]; p++)
-                s = vcfg_meet(s, out[preds[p]]);
+        for (size_t b = 0; b < g.nb; b++) {
+            vcfg_state s = g.entry[b] ? VCFG_BOTTOM : (vcfg_state){0};
+            for (size_t p = g.pstart[b]; p < g.pstart[b + 1]; p++)
+                s = vcfg_meet(s, out[g.preds[p]]);
             in[b] = s;
-            for (size_t i = bstart[b]; i < bstart[b + 1]; i++)
+            for (size_t i = g.bstart[b]; i < g.bstart[b + 1]; i++)
                 vcfg_step(state, &s, &ops[i], false);
             if (!vcfg_eq(&s, &out[b])) {
                 out[b] = s;
@@ -10193,22 +10247,20 @@ static void vcfg_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
         }
     }
     if (settled) {
-        for (size_t b = 0; b < nb; b++) {
+        for (size_t b = 0; b < g.nb; b++) {
             vcfg_state st = in[b];
-            for (size_t i = bstart[b]; i < bstart[b + 1]; i++)
+            for (size_t i = g.bstart[b]; i < g.bstart[b + 1]; i++)
                 vcfg_step(state, &st, &ops[i], true);
         }
-        vcfg_loops(state, ops, n, bstart, nb, pstart, preds, entry, in);
+        vcfg_loops(state, ops, n, g.bstart, g.nb, g.pstart, g.preds,
+                   g.entry, in);
     }
-    free(pstart);
-    free(preds);
 done:
+    rgn_cfg_free(&g);
     free(ops);
-    free(bstart);
-    free(entry);
+    free(ins);
     free(in);
     free(out);
-    free(npred);
 }
 
 // The whole section, once: regions start at the section, at each
@@ -10352,6 +10404,358 @@ bool check_vset_loop_invariant(riscvlint_state *state, const cs_insn *insn,
     return true;
 }
 
+// ---- shrink-wrap audit ----
+
+// A return that some path from its function's entry reaches having
+// saved one of s1-s11 and used none of them. A compiler that
+// shrink-wraps saves them after the branch that takes that path. RV64
+// has no store pair, so each register the path saves costs it an sd
+// and an ld of its own. Found by a forward dataflow over each region
+// between function starts, on the blocks the vector configuration's
+// dataflow uses.
+
+// s1 and s2-s11. Not s0: it is the frame pointer wherever one is kept,
+// and a path that names it for that is not using a saved register.
+#define SWRAP_JUDGED ((1u << 9) | (0x3ffu << 18))
+
+// A function with no branch and at most this many instructions may be
+// an outlined fragment, whose saves are its caller's business.
+#define SWRAP_FRAGMENT 64
+
+enum { SWRAP_PLAIN, SWRAP_CALL, SWRAP_LOST, SWRAP_RET };
+
+// One instruction's part, worked out once per region.
+typedef struct {
+    uint32_t named;     // judged registers it reads or writes
+    uint8_t kind;       // SWRAP_*
+    uint8_t data;       // an sd of a judged register, or an ld of one or
+    uint8_t base;       // of ra, through sp or s0 (base 2 or 8); else 0
+    bool store;
+    bool release;       // `addi sp,sp,K` with K > 0, or `addi sp,s0,K`
+    bool sets_fp;       // `addi s0,sp,K`
+    bool writes_s0;     // any other write of s0
+} swrap_op;
+
+// What the paths from the entry to a point know. `clean` and `call`
+// say some path has named none of s1-s11 but to save or restore one:
+// `clean` with every call on it followed since by part of an epilogue,
+// `call` past a call that has not been, after which a return may be
+// the next function's, the call having been one that does not return.
+// `fp` and `saved` hold on every path: s0 is sp at entry plus a
+// constant, and the judged registers stored through sp or s0.
+typedef struct {
+    bool reached, clean, call, fp;
+    uint32_t saved;
+} swrap_state;
+
+static const swrap_state SWRAP_ENTRY = {.reached = true, .clean = true};
+// Reached from somewhere the region does not show: no path from the
+// entry starts there, so it constrains nothing the paths that do know.
+static const swrap_state SWRAP_UNKNOWN = {.reached = true, .fp = true,
+                                          .saved = SWRAP_JUDGED};
+
+static bool swrap_eq(const swrap_state *a, const swrap_state *b)
+{
+    return a->reached == b->reached && a->clean == b->clean &&
+           a->call == b->call && a->fp == b->fp && a->saved == b->saved;
+}
+
+static swrap_state swrap_meet(swrap_state a, swrap_state b)
+{
+    if (!a.reached) return b;
+    if (!b.reached) return a;
+    swrap_state r = {true, a.clean || b.clean, a.call || b.call,
+                     a.fp && b.fp, a.saved & b.saved};
+    return r;
+}
+
+static void swrap_step(swrap_state *s, const swrap_op *o)
+{
+    if (!s->reached) return;
+    uint32_t named = o->named;
+    bool frame = o->base == 2 || (o->base == 8 && s->fp);
+    if (frame) {
+        named &= ~(1u << o->data);
+        if (o->store) s->saved |= 1u << o->data;
+    }
+    if (o->kind == SWRAP_LOST || named) s->clean = s->call = false;
+    if (o->kind == SWRAP_CALL) {
+        s->call = s->call || s->clean;
+        s->clean = false;
+    }
+    if (o->release || (frame && !o->store)) {   // part of an epilogue
+        s->clean = s->clean || s->call;
+        s->call = false;
+    }
+    if (o->sets_fp) s->fp = true;
+    else if (o->writes_s0) s->fp = false;
+}
+
+// The encoding at `a` and its length, or 0 where none fits. Unlike
+// riscvlint_word_at, this reads a two-byte instruction in the
+// section's last two bytes, which is a `ret` as often as not.
+static unsigned swrap_word(const riscvlint_state *state, uint64_t a,
+                           uint32_t *w)
+{
+    size_t left = state->size - (size_t)(a - state->vaddr);
+    if (left < 2) return 0;
+    *w = 0;
+    memcpy(w, state->code + (a - state->vaddr), left < 4 ? left : 4);
+    unsigned len = rv_insn_len(*w);
+    return len <= left ? len : 0;
+}
+
+static void swrap_found(riscvlint_state *state, uint64_t addr, uint64_t entry,
+                        uint32_t regs)
+{
+    if (state->nswrap == state->swrap_cap) {
+        size_t cap = state->swrap_cap ? 2 * state->swrap_cap : 64;
+        struct rvl_swrap *p = realloc(state->swrap, cap * sizeof *p);
+        if (!p) return;
+        state->swrap = p;
+        state->swrap_cap = cap;
+    }
+    state->swrap[state->nswrap++] = (struct rvl_swrap){addr, entry, regs};
+}
+
+static void swrap_region(riscvlint_state *state, uint64_t lo, uint64_t hi,
+                         const vcfg_edge *edges, size_t nedges)
+{
+    // A function a branch from elsewhere enters past its start: the
+    // state there is the other function's.
+    for (size_t e = rgn_edge_from(edges, nedges, lo + 1);
+         e < nedges && edges[e].target < hi; e++)
+        if (edges[e].site < lo || edges[e].site >= hi) return;
+    size_t n = 0;
+    for (uint64_t a = lo; a < hi; a += 2)
+        if (bit_test(state->starts, (size_t)(a - state->vaddr) / 2)) n++;
+    if (n == 0 || n > VCFG_REGION_MAX) return;
+    swrap_op *ops = calloc(n, sizeof *ops);
+    rgn_insn *ins = calloc(n, sizeof *ins);
+    swrap_state *in = calloc(n, sizeof *in), *out = calloc(n, sizeof *out);
+    rgn_cfg g = {0};
+    if (!ops || !ins || !in || !out) goto done;
+
+    size_t k = 0;
+    uint64_t prev = 0;
+    bool branch = false, saves = false;
+    for (uint64_t a = lo; a < hi; a += 2) {
+        if (!bit_test(state->starts, (size_t)(a - state->vaddr) / 2)) continue;
+        swrap_op *o = &ops[k];
+        rgn_insn *r = &ins[k++];
+        uint32_t w;
+        const rvl_dec *d = live_decode(state, a);
+        unsigned len = swrap_word(state, a, &w);
+        r->addr = a;
+        if (!d || !d->ok || !len) {
+            o->kind = SWRAP_LOST;
+            r->flow = VFLOW_END;
+            r->len = 2;
+            prev = 0;
+            continue;
+        }
+        r->len = (uint8_t)len;
+        uint64_t target;
+        bool call;
+        int flow = vcfg_flow(state, a, w, r->len, prev, &target, &call);
+        prev = a;
+        if (flow == VFLOW_BRANCH) branch = true;
+        // A jump through a register has no edge here, and what it
+        // reaches starts unknown.
+        r->flow = (uint8_t)(flow == VFLOW_INDIRECT ? VFLOW_END : flow);
+
+        // Capstone's reads and writes, as the liveness walk takes them,
+        // and the register a pure definition writes, which the decoder
+        // sweep finds Capstone omits for a few compressed encodings.
+        rv_mem_kind kind;
+        unsigned data, base, rd, rs1;
+        int64_t off, imm;
+        uint32_t named = (uint32_t)(d->reads | d->writes);
+        if (rv_pure_def(w, r->len, &rd) && rd < 32) named |= 1u << rd;
+        o->named = named & SWRAP_JUDGED;
+        if (rv_decode_mem(w, r->len, &kind, &data, &base, &off) &&
+            (base == 2 || base == 8) &&
+            ((kind == RV_MEM_SD && (SWRAP_JUDGED >> data & 1)) ||
+             (kind == RV_MEM_LD && ((SWRAP_JUDGED | 2u) >> data & 1)))) {
+            o->data = (uint8_t)data;
+            o->base = (uint8_t)base;
+            o->store = kind == RV_MEM_SD;
+            saves |= o->store;
+        }
+        if (d->writes >> 2 & 1) {
+            if (rv_decode_sp_adjust(w, r->len, &imm))
+                o->release = imm > 0;
+            else if (rv_decode_addi(w, r->len, &rd, &rs1, &imm) && rd == 2 &&
+                     rs1 == 8)
+                o->release = true;
+            else
+                o->kind = SWRAP_LOST;       // a stack switched, or alloca
+        }
+        if (d->writes >> 8 & 1) {
+            o->sets_fp = rv_decode_addi(w, r->len, &rd, &rs1, &imm) &&
+                         rd == 8 && rs1 == 2;
+            o->writes_s0 = !o->sets_fp;
+        }
+        if (corr_trap(w, r->len)) {
+            o->kind = SWRAP_LOST;
+            r->flow = VFLOW_END;
+        } else if (d->kind & LIVE_OPAQUE) {
+            o->kind = SWRAP_LOST;
+        } else if (call) {
+            // Linked through anything but ra: millicode, such as
+            // -msave-restore's, or an outlined fragment, either of which
+            // may save or touch the callee-saved registers itself.
+            o->kind = (d->writes >> 1 & 1) ? SWRAP_CALL : SWRAP_LOST;
+        } else if (flow == VFLOW_END && (d->kind & LIVE_RET)) {
+            o->kind = SWRAP_RET;
+        }
+    }
+    n = k;
+    if (!saves || (!branch && n <= SWRAP_FRAGMENT)) goto done;
+    if (!rgn_cfg_build(state, ins, n, lo, hi, edges, nedges, &g)) goto done;
+
+    bool settled = false;
+    for (int pass = 0; pass < VCFG_PASSES && !settled; pass++) {
+        settled = true;
+        for (size_t b = 0; b < g.nb; b++) {
+            swrap_state s = b == 0       ? SWRAP_ENTRY
+                            : g.entry[b] ? SWRAP_UNKNOWN
+                                         : (swrap_state){0};
+            for (size_t p = g.pstart[b]; p < g.pstart[b + 1]; p++)
+                s = swrap_meet(s, out[g.preds[p]]);
+            in[b] = s;
+            for (size_t i = g.bstart[b]; i < g.bstart[b + 1]; i++)
+                swrap_step(&s, &ops[i]);
+            if (!swrap_eq(&s, &out[b])) {
+                out[b] = s;
+                settled = false;
+            }
+        }
+    }
+    if (!settled) goto done;
+    for (size_t b = 0; b < g.nb; b++) {
+        swrap_state s = in[b];
+        for (size_t i = g.bstart[b]; i < g.bstart[b + 1]; i++) {
+            if (ops[i].kind == SWRAP_RET && s.reached && s.clean &&
+                (s.saved & SWRAP_JUDGED))
+                swrap_found(state, ins[i].addr, lo, s.saved & SWRAP_JUDGED);
+            swrap_step(&s, &ops[i]);
+        }
+    }
+done:
+    rgn_cfg_free(&g);
+    free(ops);
+    free(ins);
+    free(in);
+    free(out);
+}
+
+// The whole section, once: regions start where vcfg_analyze's do, at
+// the section, at each function start the caller marked, and at each
+// call's target.
+static void swrap_analyze(riscvlint_state *state)
+{
+    state->swrap_done = true;
+    size_t nbytes = state->size / 2 / 8 + 1;
+    uint8_t *rstart = calloc(nbytes, 1);
+    vcfg_edge *edges = NULL;
+    size_t nedges = 0, cap = 0;
+    if (!rstart) goto done;
+    bit_set(rstart, 0);
+    if (state->entries)
+        for (size_t i = 0; i < nbytes; i++) rstart[i] |= state->entries[i];
+    size_t units = state->size / 2;
+    uint64_t prev = 0;
+    for (size_t unit = 0; unit < units; unit++) {
+        if (!bit_test(state->starts, unit)) continue;
+        uint64_t a = state->vaddr + 2 * (uint64_t)unit;
+        uint32_t w;
+        unsigned len = swrap_word(state, a, &w);
+        if (!len) continue;
+        uint64_t t;
+        bool call;
+        int flow = vcfg_flow(state, a, w, len, prev, &t, &call);
+        prev = a;
+        if (!t || t < state->vaddr || t >= state->vaddr + state->size)
+            continue;
+        if (call) {
+            bit_set(rstart, (size_t)(t - state->vaddr) / 2);
+            continue;
+        }
+        if (flow != VFLOW_BRANCH && flow != VFLOW_JUMP) continue;
+        if (nedges == cap) {
+            cap = cap ? 2 * cap : 1024;
+            vcfg_edge *p = realloc(edges, cap * sizeof *p);
+            if (!p) goto done;
+            edges = p;
+        }
+        edges[nedges].target = t;
+        edges[nedges].site = a;
+        nedges++;
+    }
+    qsort(edges, nedges, sizeof *edges, vcfg_edge_cmp);
+    for (size_t u = 0; u < units;) {
+        size_t v = u + 1;
+        while (v < units && !bit_test(rstart, v)) v++;
+        swrap_region(state, state->vaddr + 2 * (uint64_t)u,
+                     state->vaddr + 2 * (uint64_t)v, edges, nedges);
+        u = v;
+    }
+done:
+    free(rstart);
+    free(edges);
+}
+
+// The judged registers in `m` by name, a run of three or more as a
+// range: "s1, s2", "s1-s4, s6". s1 is x9 and s2-s11 are x18-x27.
+static void swrap_regs_text(uint32_t m, char *buf, size_t size)
+{
+    unsigned s = (m >> 9 & 1u) << 1 | (m >> 18 & 0x3ffu) << 2;
+    size_t p = 0;
+    buf[0] = '\0';
+    for (unsigned i = 1; i <= 11 && p < size; i++) {
+        if (!(s >> i & 1u)) continue;
+        unsigned j = i;
+        while (j < 11 && (s >> (j + 1) & 1u)) j++;
+        if (j >= i + 2) {
+            p += (size_t)snprintf(buf + p, size - p, "%ss%u-s%u",
+                                  p ? ", " : "", i, j);
+            i = j;
+        } else {
+            p += (size_t)snprintf(buf + p, size - p, "%ss%u", p ? ", " : "", i);
+        }
+    }
+}
+
+bool check_shrinkwrap_audit(riscvlint_state *state, const cs_insn *insn,
+                            riscvlint_finding *finding)
+{
+    if (!(state->audits & RISCVLINT_AUDIT_SHRINKWRAP)) return false;
+    // Go keeps no register across a call but ra, so it saves none.
+    if (state->go || !state->dec || !state->starts) return false;
+    if (!state->swrap_done) swrap_analyze(state);
+    size_t l = 0, h = state->nswrap;
+    while (l < h) {
+        size_t m = (l + h) / 2;
+        if (state->swrap[m].addr < insn->address) l = m + 1;
+        else h = m;
+    }
+    if (l == state->nswrap || state->swrap[l].addr != insn->address)
+        return false;
+    const struct rvl_swrap *x = &state->swrap[l];
+    char regs[40];
+    swrap_regs_text(x->regs, regs, sizeof regs);
+    finding->title = "callee-saved registers saved on a path that uses none "
+                     "(shrink-wrap audit)";
+    finding->address = insn->address;
+    finding->insn_count = 1;
+    snprintf(finding->replacement, sizeof finding->replacement,
+             "a path from the entry at 0x%" PRIx64 " saves %s and uses %s",
+             x->entry, regs,
+             __builtin_popcount(x->regs) == 1 ? "it nowhere" : "none of them");
+    return true;
+}
+
 static const riscvlint_check_fn riscvlint_checks[] = {
     check_call_pair_to_jal,
     check_slli_add_to_shadd,
@@ -10416,6 +10820,7 @@ static const riscvlint_check_fn riscvlint_checks[] = {
     check_frame_at_return,
     check_vset_in_force,
     check_vset_loop_invariant,
+    check_shrinkwrap_audit,
 };
 
 size_t riscvlint_scan(riscvlint_state *state, csh handle,

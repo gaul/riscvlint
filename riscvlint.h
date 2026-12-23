@@ -350,9 +350,9 @@ bool riscvlint_parse_ext_name(const char *name, unsigned *exts);
 // code that proposes no rewrite. Every audit finding is a review item:
 // nothing at the site can be respelled, and the finding names what to
 // look at instead -- a constant, an offset. armlint's `-a` class, with
-// the two of its audits that have a RISC-V shape; its PAC audit has
-// none, there being no pointer authentication here. The third audit,
-// `lrsc`, is RISC-V's own, and its review item is a loop.
+// the audits that have a RISC-V shape; its PAC audit has none, there
+// being no pointer authentication here. `lrsc` is RISC-V's own, and its
+// review item is a loop.
 //
 // Audit findings count toward the total and the exit status like any
 // other, so a test suite that gates on a clean run should not pass -a;
@@ -362,10 +362,12 @@ typedef enum {
     RISCVLINT_AUDIT_CONST = 1u << 1,    // -a const: check_const_audit
     RISCVLINT_AUDIT_LRSC  = 1u << 2,    // -a lrsc: check_lrsc_audit
     RISCVLINT_AUDIT_CORRECTNESS = 1u << 3,  // -a correctness: the two below
+    RISCVLINT_AUDIT_SHRINKWRAP  = 1u << 4,  // -a shrinkwrap:
+                                            // check_shrinkwrap_audit
 } riscvlint_audit;
 
-// One -a argument: `imm`, `const`, `lrsc` or `correctness`. False for
-// anything else.
+// One -a argument: `imm`, `const`, `lrsc`, `correctness` or
+// `shrinkwrap`. False for anything else.
 bool riscvlint_parse_audit_name(const char *name, unsigned *audits);
 
 void riscvlint_state_set_audits(riscvlint_state *state, unsigned audits);
@@ -1904,18 +1906,41 @@ bool check_vset_in_force(riscvlint_state *state, const cs_insn *insn,
 bool check_vset_loop_invariant(riscvlint_state *state, const cs_insn *insn,
                                riscvlint_finding *finding);
 
+// Shrink-wrap audit (opt-in, RISCVLINT_AUDIT_SHRINKWRAP / -a
+// shrinkwrap): a return that some path from its function's entry
+// reaches having stored one of s1-s11 through sp or s0 and named none of
+// them otherwise, the stores that save and the loads that restore
+// aside. The saves belong after the branch that takes that path, where
+// a compiler that shrink-wraps puts them. The registers named are those
+// every path from the entry to the return has stored, so a function
+// already shrink-wrapped, whose early path saves nothing, is not
+// reported. A forward dataflow over each region between function
+// starts, on the blocks the vector configuration's uses; s0 counts as a
+// base only after `addi s0,sp,K`. A path ends at a jump through a
+// register, a trap, a call through anything but ra, and a write of sp
+// by other than an immediate, and a return after a call with no part of
+// an epilogue since is not judged. Skipped: a function a branch from
+// another enters past its start, one with no branch and at most 64
+// instructions, which may be an outlined fragment, and Go's, which keep
+// no register across a call. Whether the path runs often enough to
+// matter is a profile's question; the finding has no rewrite. Reported
+// at the return.
+bool check_shrinkwrap_audit(riscvlint_state *state, const cs_insn *insn,
+                            riscvlint_finding *finding);
+
 // Marks where functions start, from the symbol table and the unwind
 // tables, so that the correctness audit's walks end there -- a call
 // that does not return is followed by the next function, which nothing
-// in the section need branch to -- and the vector configuration
-// dataflow starts from nothing known there. Call after
-// riscvlint_state_set_section; calls accumulate.
+// in the section need branch to -- and the dataflows over a function,
+// the vector configuration's and the shrink-wrap audit's, start there.
+// Call after riscvlint_state_set_section; calls accumulate.
 void riscvlint_state_set_entries(riscvlint_state *state,
                                  const uint64_t *addrs, size_t count);
 
 // Go's ABIInternal passes and returns values in registers the psABI
 // leaves undefined across a call, and keeps none but ra, so the
-// correctness audit's register claims stand down for it.
+// correctness audit's register claims stand down for it, and the
+// shrink-wrap audit has nothing to judge.
 void riscvlint_state_set_go(riscvlint_state *state, bool go);
 
 // A transfer whose target is an unconditional jump: a conditional

@@ -2322,7 +2322,8 @@ static const struct option_spec options[] = {
      "where separate debug files live (default /usr/lib/debug;\n"
      "empty for none)"},
     {OPT_ENABLE, "-a", "--enable", "AUDIT",
-     "also run the imm, const, lrsc or correctness audit"},
+     "also run the imm, const, lrsc, correctness or shrinkwrap\n"
+     "audit"},
     {OPT_HELP, "-h", "--help", NULL,
      "print this help"},
 };
@@ -2442,7 +2443,8 @@ int main(int argc, char **argv)
             unsigned a;
             if (!riscvlint_parse_audit_name(value, &a)) {
                 fprintf(stderr, "%s: unknown --enable audit '%s' (known: imm, "
-                        "const, lrsc, correctness)\n", argv[0], value);
+                        "const, lrsc, correctness, shrinkwrap)\n", argv[0],
+                        value);
                 return 2;
             }
             audits |= a;

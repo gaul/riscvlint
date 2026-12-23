@@ -1,0 +1,18 @@
+callee-saved registers saved on a path that uses none (shrink-wrap audit) at offset: 0x26 <early+0x26>: -> a path from the entry at 0x0 saves s1-s3 and uses none of them (1 instructions)
+  ret 
+
+callee-saved registers saved on a path that uses none (shrink-wrap audit) at offset: 0x5e <separate+0x1e>: -> a path from the entry at 0x40 saves s1 and uses it nowhere (1 instructions)
+  ret 
+
+callee-saved registers saved on a path that uses none (shrink-wrap audit) at offset: 0x80 <framed+0x20>: -> a path from the entry at 0x60 saves s1 and uses it nowhere (1 instructions)
+  ret 
+
+Optimization opportunities by type:
+       3  callee-saved registers saved on a path that uses none (shrink-wrap audit)
+
+Optimization opportunities by function:
+       1  early
+       1  framed
+       1  separate
+
+3 optimization opportunities in 100 instructions
