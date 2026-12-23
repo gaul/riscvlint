@@ -86,6 +86,20 @@ expect 2 -r "$WORK/does-not-exist"
 expect 0 -l "$WORK/clean.o"
 expect 1 -l "$WORK/dirty.o"
 expect 0 -i -l "$WORK/dirty.o"
+# The linkage census likewise, beside the scan or a census; an object
+# has no linkage yet, which is an answer and not a failure. It is not
+# part of the JSON document.
+expect 0 -k "$WORK/clean.o"
+expect 1 -k "$WORK/dirty.o"
+expect 0 -i -k "$WORK/dirty.o"
+expect 2 -k "$WORK/does-not-exist"
+expect 2 --json -k "$WORK/clean.o"
+if "$ROOT/riscvlint" -k "$WORK/clean.o" 2> /dev/null |
+        grep -q '^Linkage in .*: a relocatable object is not linked'; then
+    ok "-k says an object is not linked"
+else
+    bad "-k says an object is not linked"
+fi
 # -q asks for the default and is kept only so the invocations that
 # passed it still work, so it must stay accepted.
 expect 1 -q "$WORK/dirty.o"
@@ -100,6 +114,7 @@ expect 0 --registers "$WORK/dirty.o"
 expect 0 --fusion "$WORK/dirty.o"
 expect 1 --constants "$WORK/dirty.o"
 expect 1 --literals "$WORK/dirty.o"
+expect 1 --linkage "$WORK/dirty.o"
 expect 1 -m rva23 "$WORK/dirty.o"
 expect 1 --assume rva23 "$WORK/dirty.o"
 expect 1 --assume=rva23 "$WORK/dirty.o"
@@ -123,8 +138,8 @@ expect 2 -f "$WORK/dirty.o"
 expect 0 --help
 expect 0 -h
 missing=""
-for name in verbose quiet isa registers fusion constants literals json assume \
-            enable help; do
+for name in verbose quiet isa registers fusion constants literals linkage json \
+            assume enable help; do
     "$ROOT/riscvlint" --help | grep -q -- "--$name" || missing="$missing --$name"
 done
 if [ -z "$missing" ]; then

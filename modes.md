@@ -1,7 +1,7 @@
 # Census and audit modes
 
-The reports riscvlint makes besides the lint scan: five that
-replace or join it, and four audits that report review items rather
+The reports riscvlint makes besides the lint scan: six that
+replace or join it, and five audits that report review items rather
 than rewrites. The [README](README.md#checks) lists them.
 
 ## ISA census (`-i`, `--isa`)
@@ -578,6 +578,128 @@ Not covered: loads through a base set on another path, through a
 pointer loaded from the GOT, or through gp set by anything but
 `auipc` + `addi`; and in an unlinked object every address waits on a
 relocation, so its loads are counted as waiting on the linker.
+
+## Linkage census (`-k`, `--linkage`)
+
+`riscvlint -k` adds a count of what the link left indirect in an
+executable or shared library: the calls that reach their function
+through a PLT entry, and the loads that fetch an address from the GOT
+before using it. Each is split by whether the symbol behind it is one
+the binary defines itself. It is armlint's `-k`.
+
+```console
+$ riscvlint -k -r libmozsqlite3.so
+...
+Linkage in libmozsqlite3.so: 11591 direct calls, 2617 of them through the PLT (22.6%)
+  PLT entries                                         88
+    for a function defined here                       36
+  calls and tail calls through the PLT              2669
+    to a function defined here                       529
+    to a function defined elsewhere                 2140
+  loads from the GOT                                1093
+    of a symbol defined elsewhere                    549
+      of them the stack guard                        546
+    of a symbol defined here                          25
+    of an address no symbol names                    519
+    of a thread-local offset or descriptor             0
+  defined here and called through the PLT:
+         190  sqlite3_log
+          93  sqlite3_initialize
+          38  sqlite3_result_error_nomem
+          37  sqlite3_mprintf
+          21  sqlite3_snprintf
+    ... and 31 more (-v lists 20)
+  defined here and loaded from the GOT:
+          19  sqlite3_free
+           4  sqlite3_temp_directory
+           2  sqlite3_version
+```
+
+What each line means for the build:
+
+* A call through the PLT **to a function defined here** is the price
+  of leaving the function preemptible: the caller and callee are in
+  one library, and the call still runs the entry's `auipc`, load and
+  indirect jump so that another library could replace the callee.
+  `-Wl,-Bsymbolic` or `-Bsymbolic-functions`,
+  `-fno-semantic-interposition` with protected or hidden visibility,
+  or a hidden alias for internal callers binds them directly.
+* A GOT load **of a symbol defined here** is the same for data, and
+  for a function whose address is taken.
+* A GOT load **of an address no symbol names** fills its slot with a
+  local address (a relative relocation, in `.rela.dyn` or
+  `.relr.dyn`): the `auipc` and `ld` could have been an `auipc` and
+  `addi`, with no load.
+* Calls and loads **defined elsewhere** are what dynamic linking
+  costs and nothing in this binary changes them. The stack guard is
+  counted apart because it is most of them wherever the stack
+  protector is on: riscv64 glibc keeps the guard in a global,
+  `__stack_chk_guard`, and each protected function finds it through
+  the GOT.
+* The thread-local line counts loads of a TLS offset (initial-exec)
+  or descriptor. A further line, **of a value the link fixed**,
+  appears when a load reads a slot no dynamic relocation fills; in an
+  executable those are mostly thread-local offsets the link already
+  knew.
+
+`-v` lengthens the two lists to 20 and adds the symbols defined
+elsewhere. The census rides along with the scan or another report,
+is informational and does not change the exit status; `--json`
+describes the lint scan alone, so the combination is refused.
+
+Site counts over the corpus, as `tools/fetch_corpus.py` now fetches
+it:
+
+| Objects | direct calls | through the PLT | to a function defined here | GOT loads | stack guard | defined here | no symbol |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| libxul.so | 1,829,822 | 594,292 (32.5%) | 0 | 150,339 | 92,239 | 0 | 4,513 |
+| 8 other Firefox objects | 59,566 | 20,021 (33.6%) | 1,576 | 6,973 | 2,990 | 233 | 3,391 |
+| Debian libLLVM 22 | 989,934 | 254,578 (25.7%) | 0 | 100,902 | 47,920 | 31,167 | 17,136 |
+| libLLVM 20 | 930,893 | 236,200 (25.4%) | 0 | 98,919 | 45,101 | 32,664 | 16,376 |
+| Ubuntu libLLVM 22 | 981,834 | 244,335 (24.9%) | 0 | 98,745 | 47,420 | 29,843 | 16,873 |
+| Qt6Core | 59,957 | 15,988 (26.7%) | 0 | 7,588 | 4,644 | 2,529 | 369 |
+| 6 Rust | 237,710 | 44,410 (18.7%) | 1 | 4,978 | 0 | 0 | 4,758 |
+| 12 Go | 948,636 | 108 (0.0%) | 0 | 16 | 0 | 8 | 0 |
+| all | 6,038,352 | 1,409,932 (23.3%) | 1,577 | 468,460 | 240,314 | 96,444 | 63,416 |
+
+The to-a-function-defined-here column includes tail calls, which the
+call columns do not.
+
+* The large libraries bind their own functions: libxul, the three
+  libLLVM builds and Qt6Core have no PLT entry for a function they
+  define. All but one of the 1,577 are in Firefox's small libraries,
+  most in libmozavutil (860, `av_freep` and `av_log` first) and
+  libmozsqlite3 (529).
+* A quarter to a third of the direct calls in the C++ libraries still
+  go through the PLT, to a few functions of libc and libstdc++:
+  libxul's are `free` (172,526), `__stack_chk_fail` (92,239) and
+  `memcpy` (69,172).
+* The stack guard is 240,314 of the 468,460 GOT loads. Its count in
+  libxul and in Debian's libLLVM 22 is exactly that of the calls to
+  `__stack_chk_fail`: one load a protected function.
+* libLLVM's GOT loads of its own symbols are mostly vtables and the
+  analysis keys (`llvm::cl::Option`'s vtable 1,507 times in Debian's
+  libLLVM 22), which default visibility leaves preemptible; Qt6Core's
+  are `QString::_empty`, `QByteArray::_empty` and the static meta
+  objects.
+* 47,728 of libxul's loads of a symbol defined elsewhere are of one
+  variable, `gMozCrashReason`.
+* The Go toolchain's binaries have no PLT; `gh` and `restic`, built
+  with cgo, have 60 calls through one each.
+
+Limits:
+
+* The counts are of sites. Nothing here says how often a site runs.
+* A register holds a known address from an `auipc` until an
+  instruction that may write it, a jump, or a call that does not
+  preserve it; an `ld` or `jalr` through it then is one to look up. A
+  pair the compiler's scheduler split is found, which matters: a tenth
+  of the corpus's GOT loads are not next to their `auipc`. A pair split
+  by a branch target is taken as one all the same.
+* "Defined here" is the dynamic symbol table's answer, so it covers
+  exported symbols. A hidden function never has a PLT entry.
+* The PLT is recognized by its entries' `auipc t3` and `ld t3`, the
+  form GNU ld and lld write. A relocatable object has no linkage yet.
 
 ## Audits (`-a`, `--enable`)
 

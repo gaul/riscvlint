@@ -1375,6 +1375,31 @@ indirect calls and judged 950,718 returns.
 Not yet done: armlint's `.eh_frame` check, which holds the unwind
 tables to the prologues, and the floating-point registers.
 
+## Linkage census, as the `-k` report measures it  [implemented]
+
+Not a candidate check -- a report, armlint's `-k` ported; see
+[modes.md](modes.md#linkage-census--k---linkage). Ported expecting
+calls through the PLT to a library's own functions, as armlint found
+in Debian's libcrypto, and the corpus has almost none: 1,577 of
+1,462,388, all but one in Firefox's small libraries. What it has
+instead is in the GOT, 468,460 loads over 108 million instructions:
+
+* **The stack guard, 240,314.** One `auipc` + `ld` a protected
+  function to find `__stack_chk_guard`, before the load of the guard
+  itself. A guard at an offset from tp would need neither.
+* **A symbol the library defines, 96,444.** All but 2,770 in the
+  three libLLVM builds: vtables and analysis keys left preemptible.
+  Each is a load where `auipc` + `addi` would do, and the remedy is
+  the build's (`-Bsymbolic`, or visibility).
+* **An address no symbol names, 63,416.** The slot holds a local
+  address, so nothing about preemption asks for the load. Not yet
+  traced to what leaves them: 17,136 in Debian's libLLVM 22 and 3,452
+  in rust-coreutils.
+
+The first version, a probe outside the tree, paired an `auipc` only
+with the instruction after it and found 419,307 loads; following the
+register finds the tenth that the scheduler split.
+
 ## Shrink-wrap audit, as `-a shrinkwrap` measures it  [implemented]
 
 armlint's audit: a return that some path from the entry reaches
