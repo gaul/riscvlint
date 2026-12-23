@@ -39,14 +39,14 @@ PKGS = [
     ("rust", f"{BASE}/universe/r/rust-hyperfine/hyperfine_1.19.0-2ubuntu1_riscv64.deb"),
     # uutils, which is Ubuntu's default coreutils since 25.10: a large
     # body of Rust that is neither a search tool nor a one-binary CLI.
-    ("rust", f"{BASE}/main/r/rust-coreutils/rust-coreutils_0.10.0-1ubuntu2_riscv64.deb"),
+    ("rust", f"{BASE}/main/r/rust-coreutils/rust-coreutils_0.12.0-1ubuntu2_riscv64.deb"),
     # libxul.so, from Debian -- see the module docstring. The largest
     # single C++ object available for riscv64 anywhere.
-    ("cpp",  f"{DEBIAN}/main/f/firefox-esr/firefox-esr_153.1.0esr-1_riscv64.deb"),
+    ("cpp",  f"{DEBIAN}/main/f/firefox-esr/firefox-esr_153.8.0esr-2_riscv64.deb"),
     # The controlled pair: libLLVM 22.1.8 built for the rv64gc baseline
     # and for RVA23, from the same upstream release. 132 MB and 138 MB
     # of C++, which makes each of them larger than libxul.
-    ("cpp",  f"{DEBIAN}/main/l/llvm-toolchain-22/libllvm22_22.1.8-1+b2_riscv64.deb",
+    ("cpp",  f"{DEBIAN}/main/l/llvm-toolchain-22/libllvm22_22.1.8-4%2bb1_riscv64.deb",
              "debian-libllvm22"),
     ("cpp",  f"{BASE}/main/l/llvm-toolchain-22/libllvm22_22.1.8-1ubuntu1_riscv64.deb",
              "ubuntu-libllvm22"),

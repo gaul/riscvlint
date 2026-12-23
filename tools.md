@@ -311,7 +311,13 @@ census had undercounted it 147-fold because LLVM's scheduler splits the
 `lui` from its `addi`. A second object is what made that visible.
 
 `corpus/` is not checked in. Fetch it with
-`tools/fetch_corpus.py`, then:
+`tools/fetch_corpus.py`. The archives keep only current versions, and
+three packages have moved on since the figures above were taken: it
+now fetches rust-coreutils 0.12.0, firefox-esr 153.8.0esr and Debian's
+libllvm22 22.1.8-4+b1, 108,171,106 instructions in all (libxul
+35,560,763, `debian-libllvm22` 17,411,179). A figure recorded at the
+old versions stands as measured; a new one says which corpus it is
+over. Then:
 
 ```sh
 make
