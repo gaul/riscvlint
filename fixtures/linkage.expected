@@ -4,16 +4,18 @@ Linkage in linkage.o: 4 direct calls, 3 of them through the PLT (75.0%)
   calls and tail calls through the PLT                 4
     to a function defined here                         2
     to a function defined elsewhere                    2
-  loads from the GOT                                   6
+  loads from the GOT                                   7
     of a symbol defined elsewhere                      2
       of them the stack guard                          1
-    of a symbol defined here                           2
+    of a symbol defined here                           3
+      of them one the link bound                       1
     of an address no symbol names                      1
     of a thread-local offset or descriptor             1
   defined here and called through the PLT:
            2  own
   defined here and loaded from the GOT:
            2  own_data
+           1  bound
 Optimization opportunities by type:
        4  call pair foldable to jal
        1  dead register definition
@@ -22,4 +24,4 @@ Optimization opportunities by type:
 Optimization opportunities by function:
        6  caller
 
-6 optimization opportunities in 48 instructions
+6 optimization opportunities in 50 instructions

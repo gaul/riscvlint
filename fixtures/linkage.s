@@ -2,6 +2,8 @@
 # own and own_data are global and so preemptible, which is what sends
 # the library's own call through the PLT and its own address through
 # the GOT; hidden is neither, and its GOT slot is one no symbol names.
+# bound is exported and protected: the link binds it, so its slot names
+# no symbol either, and holds the address of one.
 
 	.option	pic
 	.text
@@ -23,6 +25,7 @@ caller:
 	la	a1, ext_data		# the GOT, a symbol defined elsewhere
 	la	a2, __stack_chk_guard	# and the stack guard
 	la	a3, hidden		# the GOT, an address no symbol names
+	la	a6, bound		# the GOT, a symbol the link bound
 	la.tls.ie a4, tvar		# the GOT, a thread-local offset
 	# A pair the compiler's scheduler split is one load all the same.
 1:	auipc	a5, %got_pcrel_hi(own_data)
@@ -48,6 +51,12 @@ local:
 own_data:
 	.quad	1
 	.size	own_data, .-own_data
+	.globl	bound
+	.protected bound
+	.type	bound, @object
+bound:
+	.quad	3
+	.size	bound, .-bound
 	.type	hidden, @object
 hidden:
 	.quad	2

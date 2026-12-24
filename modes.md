@@ -625,11 +625,17 @@ What each line means for the build:
   `-fno-semantic-interposition` with protected or hidden visibility,
   or a hidden alias for internal callers binds them directly.
 * A GOT load **of a symbol defined here** is the same for data, and
-  for a function whose address is taken.
+  for a function whose address is taken. A further line, **of them
+  one the link bound**, counts those the link has already made
+  direct: an executable's own symbols, a protected one, a function
+  under `-Bsymbolic-functions`. The slot's relocation is relative and
+  names no symbol, so the symbol is found by the address the slot
+  holds. The load is left over from a compiler that could not see the
+  binding, and the remedy is at compile time, not at the link.
 * A GOT load **of an address no symbol names** fills its slot with a
   local address (a relative relocation, in `.rela.dyn` or
-  `.relr.dyn`): the `auipc` and `ld` could have been an `auipc` and
-  `addi`, with no load.
+  `.relr.dyn`) that no dynamic symbol is defined at: the `auipc` and
+  `ld` could have been an `auipc` and `addi`, with no load.
 * Calls and loads **defined elsewhere** are what dynamic linking
   costs and nothing in this binary changes them. The stack guard is
   counted apart because it is most of them wherever the stack
@@ -653,14 +659,14 @@ it:
 | Objects | direct calls | through the PLT | to a function defined here | GOT loads | stack guard | defined here | no symbol |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | libxul.so | 1,829,822 | 594,292 (32.5%) | 0 | 150,339 | 92,239 | 0 | 4,513 |
-| 8 other Firefox objects | 59,566 | 20,021 (33.6%) | 1,576 | 6,973 | 2,990 | 233 | 3,391 |
-| Debian libLLVM 22 | 989,934 | 254,578 (25.7%) | 0 | 100,902 | 47,920 | 31,167 | 17,136 |
-| libLLVM 20 | 930,893 | 236,200 (25.4%) | 0 | 98,919 | 45,101 | 32,664 | 16,376 |
-| Ubuntu libLLVM 22 | 981,834 | 244,335 (24.9%) | 0 | 98,745 | 47,420 | 29,843 | 16,873 |
-| Qt6Core | 59,957 | 15,988 (26.7%) | 0 | 7,588 | 4,644 | 2,529 | 369 |
+| 8 other Firefox objects | 59,566 | 20,021 (33.6%) | 1,576 | 6,973 | 2,990 | 1,258 | 2,366 |
+| Debian libLLVM 22 | 989,934 | 254,578 (25.7%) | 0 | 100,902 | 47,920 | 31,667 | 16,636 |
+| libLLVM 20 | 930,893 | 236,200 (25.4%) | 0 | 98,919 | 45,101 | 33,141 | 15,899 |
+| Ubuntu libLLVM 22 | 981,834 | 244,335 (24.9%) | 0 | 98,745 | 47,420 | 30,348 | 16,368 |
+| Qt6Core | 59,957 | 15,988 (26.7%) | 0 | 7,588 | 4,644 | 2,898 | 0 |
 | 6 Rust | 237,710 | 44,410 (18.7%) | 1 | 4,978 | 0 | 0 | 4,758 |
 | 12 Go | 948,636 | 108 (0.0%) | 0 | 16 | 0 | 8 | 0 |
-| all | 6,038,352 | 1,409,932 (23.3%) | 1,577 | 468,460 | 240,314 | 96,444 | 63,416 |
+| all | 6,038,352 | 1,409,932 (23.3%) | 1,577 | 468,460 | 240,314 | 99,320 | 60,540 |
 
 The to-a-function-defined-here column includes tail calls, which the
 call columns do not.
@@ -682,6 +688,11 @@ call columns do not.
   libLLVM 22), which default visibility leaves preemptible; Qt6Core's
   are `QString::_empty`, `QByteArray::_empty` and the static meta
   objects.
+* 2,876 of the loads of a symbol defined here are of one the link
+  bound: about 500 in each libLLVM, Qt6Core's 369 (its own signals,
+  such as `QObject::destroyed`, whose address is taken), and 1,025 in
+  the `firefox-esr` and `pingsender` executables, 849 of them
+  `gMozCrashReason`.
 * 47,728 of libxul's loads of a symbol defined elsewhere are of one
   variable, `gMozCrashReason`.
 * The Go toolchain's binaries have no PLT; `gh` and `restic`, built

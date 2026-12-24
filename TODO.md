@@ -1387,14 +1387,19 @@ instead is in the GOT, 468,460 loads over 108 million instructions:
 * **The stack guard, 240,314.** One `auipc` + `ld` a protected
   function to find `__stack_chk_guard`, before the load of the guard
   itself. A guard at an offset from tp would need neither.
-* **A symbol the library defines, 96,444.** All but 2,770 in the
+* **A symbol the library defines, 99,320.** All but 4,164 in the
   three libLLVM builds: vtables and analysis keys left preemptible.
   Each is a load where `auipc` + `addi` would do, and the remedy is
-  the build's (`-Bsymbolic`, or visibility).
-* **An address no symbol names, 63,416.** The slot holds a local
-  address, so nothing about preemption asks for the load. Not yet
-  traced to what leaves them: 17,136 in Debian's libLLVM 22 and 3,452
-  in rust-coreutils.
+  the build's (`-Bsymbolic`, or visibility). 2,876 are of a symbol
+  the link had already bound, found by the address in the slot.
+* **An address no symbol names, 60,540.** The slot holds a local
+  address, so nothing about preemption asks for the load. All are
+  relative relocations, none an indirect function: the compiler could
+  not tell the symbol was local and the link bound it without
+  removing the load. 48,903 are in the three libLLVM builds, mostly
+  tables in `.data.rel.ro`; the Rust binaries' 4,758 and libxul's
+  4,513 are mostly function addresses stored to memory. The binaries
+  are stripped, so the targets go unnamed.
 
 The first version, a probe outside the tree, paired an `auipc` only
 with the instruction after it and found 419,307 loads; following the

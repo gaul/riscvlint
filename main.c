@@ -1962,7 +1962,9 @@ static void scan_section(csh handle, riscvlint_state *state,
 // binary defines itself. A call through the PLT to a function defined
 // here, and a GOT load of data defined here, are the price of leaving the
 // symbol preemptible; a GOT load of an address no symbol names is one
-// `auipc` and `addi` would have computed. The census counts sites, not
+// `auipc` and `addi` would have computed, and so is one of a symbol the
+// link has already bound, whose slot names no symbol either and is told
+// from the last by the address it holds. The census counts sites, not
 // executions, and is informational: it does not change the exit status.
 //
 // It is the driver's, over the dynamic symbols and relocations, and reads
@@ -1972,12 +1974,14 @@ static void scan_section(csh handle, riscvlint_state *state,
 
 #define SHT_RELR          19
 #define SHN_UNDEF         0
+#define R_RISCV_RELATIVE  3
 #define R_RISCV_TLS_FIRST 6     // R_RISCV_TLS_DTPMOD32
 #define R_RISCV_TLS_LAST  12    // R_RISCV_TLSDESC
 
 typedef struct {
     uint64_t offset;    // the slot the relocation fills
-    uint32_t type;
+    uint64_t addend;    // of a .rela.dyn entry
+    uint32_t type;      // 0 for a .relr.dyn entry
     uint32_t sym;       // index in .dynsym, 0 for none
 } link_reloc;
 
@@ -2000,6 +2004,8 @@ typedef struct {
     size_t nrelocs, relocs_cap;
     link_plt *plt;
     size_t nplt, plt_cap;
+    uint32_t *by_addr;  // the symbols defined here, by address
+    size_t nby_addr;
     bool failed;        // an allocation failed
 } link_ctx;
 
@@ -2022,7 +2028,7 @@ static const link_reloc *link_reloc_find(const link_ctx *c, uint64_t offset)
 }
 
 static void link_reloc_add(link_ctx *c, uint64_t offset, uint32_t type,
-                           uint64_t sym)
+                           uint64_t sym, uint64_t addend)
 {
     if (c->nrelocs == c->relocs_cap) {
         size_t cap = c->relocs_cap ? c->relocs_cap * 2 : 256;
@@ -2032,6 +2038,7 @@ static void link_reloc_add(link_ctx *c, uint64_t offset, uint32_t type,
         c->relocs_cap = cap;
     }
     c->relocs[c->nrelocs].offset = offset;
+    c->relocs[c->nrelocs].addend = addend;
     c->relocs[c->nrelocs].type = type;
     c->relocs[c->nrelocs++].sym = sym < c->nsyms ? (uint32_t)sym : 0;
 }
@@ -2061,6 +2068,30 @@ static int64_t link_sext(uint64_t v, unsigned bits)
 // The symbols with sites, most first, for the lists the report closes
 // with; the names break ties so that the order is the binary's alone.
 static const link_ctx *link_sort_ctx;
+
+static int cmp_link_addr(const void *a, const void *b)
+{
+    uint32_t sa = *(const uint32_t *)a, sb = *(const uint32_t *)b;
+    uint64_t va = link_sort_ctx->syms[sa].st_value;
+    uint64_t vb = link_sort_ctx->syms[sb].st_value;
+    if (va != vb) return va < vb ? -1 : 1;
+    int d = strcmp(link_name(link_sort_ctx, sa), link_name(link_sort_ctx, sb));
+    return d ? d : (sa > sb) - (sa < sb);
+}
+
+// The dynamic symbol defined at an address, 0 for none; of several, the
+// first by name.
+static uint32_t link_sym_at(const link_ctx *c, uint64_t addr)
+{
+    size_t lo = 0, hi = c->nby_addr;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (c->syms[c->by_addr[mid]].st_value < addr) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < c->nby_addr && c->syms[c->by_addr[lo]].st_value == addr
+        ? c->by_addr[lo] : 0;
+}
 
 static int cmp_link_top(const void *a, const void *b)
 {
@@ -2185,7 +2216,7 @@ static void linkage_print(const uint8_t *base, size_t map_len,
                 Elf64_Rela r;
                 memcpy(&r, p + k * sizeof r, sizeof r);
                 link_reloc_add(&c, r.r_offset, (uint32_t)r.r_info,
-                               r.r_info >> 32);
+                               r.r_info >> 32, (uint64_t)r.r_addend);
             }
         } else if (sh[i].sh_type == SHT_RELR) {
             uint64_t where = 0;
@@ -2193,19 +2224,34 @@ static void linkage_print(const uint8_t *base, size_t map_len,
                 uint64_t e;
                 memcpy(&e, p + k, 8);
                 if ((e & 1) == 0) {
-                    link_reloc_add(&c, e, 0, 0);
+                    link_reloc_add(&c, e, 0, 0, 0);
                     where = e + 8;
                     continue;
                 }
                 for (unsigned b = 1; b < 64; b++)
                     if (e >> b & 1)
-                        link_reloc_add(&c, where + (b - 1) * 8, 0, 0);
+                        link_reloc_add(&c, where + (b - 1) * 8, 0, 0, 0);
                 where += 63 * 8;
             }
         }
     }
     if (c.nrelocs)
         qsort(c.relocs, c.nrelocs, sizeof *c.relocs, cmp_link_reloc);
+
+    // The functions and data defined here, by address: a relative
+    // relocation names no symbol, and the address it stores may be one's.
+    c.by_addr = malloc((c.nsyms ? c.nsyms : 1) * sizeof *c.by_addr);
+    if (!c.by_addr) c.failed = true;
+    for (size_t s = 1; s < c.nsyms && !c.failed; s++) {
+        // No type, an object or a function, in a section of its own.
+        if (c.syms[s].st_shndx != SHN_UNDEF && c.syms[s].st_shndx < 0xff00 &&
+            (c.syms[s].st_info & 0xf) <= STT_FUNC)
+            c.by_addr[c.nby_addr++] = (uint32_t)s;
+    }
+    if (c.nby_addr) {
+        link_sort_ctx = &c;
+        qsort(c.by_addr, c.nby_addr, sizeof *c.by_addr, cmp_link_addr);
+    }
 
     // The PLT entries: auipc t3, then ld t3, <slot>(t3). The header
     // loads through t2 and so matches nothing.
@@ -2261,6 +2307,7 @@ static void linkage_print(const uint8_t *base, size_t map_len,
     size_t calls = 0, plt_calls = 0, plt_tails = 0;
     size_t plt_to_here = 0, plt_to_far = 0, plt_to_none = 0;
     size_t got_loads = 0, got_far = 0, got_here = 0, got_local = 0;
+    size_t got_bound = 0;
     size_t got_tls = 0, got_guard = 0, got_fixed = 0;
     // What a call leaves alone: s0, s1 and s2-s11.
     const uint32_t kept = (3u << 8) | (0x3ffu << 18);
@@ -2361,7 +2408,30 @@ static void linkage_print(const uint8_t *base, size_t map_len,
                                r->type <= R_RISCV_TLS_LAST) {
                         got_tls++;
                     } else if (r->sym == 0) {
-                        got_local++;
+                        // A relative relocation stores its addend, and
+                        // a .relr.dyn entry adds to the word in place.
+                        uint64_t to = r->addend;
+                        bool is_addr = r->type == R_RISCV_RELATIVE;
+                        for (unsigned g = 0; r->type == 0 && !is_addr &&
+                                             g < eh->e_shnum; g++) {
+                            if (!LINK_MAPPED(&sh[g]) ||
+                                !(sh[g].sh_flags & SHF_ALLOC) ||
+                                target < sh[g].sh_addr ||
+                                target - sh[g].sh_addr > sh[g].sh_size ||
+                                sh[g].sh_size - (target - sh[g].sh_addr) < 8)
+                                continue;
+                            memcpy(&to, base + sh[g].sh_offset +
+                                        (target - sh[g].sh_addr), 8);
+                            is_addr = true;
+                        }
+                        uint32_t symi = is_addr ? link_sym_at(&c, to) : 0;
+                        if (symi) {
+                            got_here++;
+                            got_bound++;
+                            got_sites[symi]++;
+                        } else {
+                            got_local++;
+                        }
                     } else if (link_defined(&c, r->sym)) {
                         got_here++;
                         got_sites[r->sym]++;
@@ -2403,6 +2473,8 @@ static void linkage_print(const uint8_t *base, size_t map_len,
     if (got_guard)
         printf("  %-44s %9zu\n", "    of them the stack guard", got_guard);
     printf("  %-44s %9zu\n", "  of a symbol defined here", got_here);
+    if (got_bound)
+        printf("  %-44s %9zu\n", "    of them one the link bound", got_bound);
     printf("  %-44s %9zu\n", "  of an address no symbol names", got_local);
     printf("  %-44s %9zu\n", "  of a thread-local offset or descriptor",
            got_tls);
@@ -2425,6 +2497,7 @@ static void linkage_print(const uint8_t *base, size_t map_len,
 out:
     free(c.relocs);
     free(c.plt);
+    free(c.by_addr);
     free(plt_sites);
     free(got_sites);
 }
