@@ -42,7 +42,11 @@ fi
 # .link sidecar below. Probed here and refused up front like the
 # assembler, since a suite that quietly dropped those fixtures would
 # report a pass it had not earned.
-LINK_FLAGS="-nostdlib -static -fuse-ld=lld"
+#
+# --build-id is spelled out because the linked fixtures' expected output
+# carries addresses, and the note moves them: the clang of Ubuntu and
+# Fedora passes it to the linker by default, and Homebrew's does not.
+LINK_FLAGS="-nostdlib -static -fuse-ld=lld -Wl,--build-id"
 printf '\t.text\n\t.globl _start\n_start:\n\tret\n' > "$PROBE/link.s"
 if ! probe_err=$($CC $CC_FLAGS $LINK_FLAGS -o "$PROBE/link.elf" \
                      "$PROBE/link.s" 2>&1); then
